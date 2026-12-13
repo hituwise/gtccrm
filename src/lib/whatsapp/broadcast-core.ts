@@ -26,6 +26,8 @@ import {
   isRecipientNotAllowedError,
 } from '@/lib/whatsapp/phone-utils';
 import { resolveTemplateRow } from '@/lib/whatsapp/template-body';
+import { extractVariableIndices } from '@/lib/whatsapp/template-validators';
+import { syncBroadcastMessagesToConversation } from '@/lib/whatsapp/broadcast-inbox-sync';
 import type { MessageTemplate } from '@/types';
 import { findOrCreateContact } from '@/lib/api/v1/contacts';
 
@@ -52,19 +54,23 @@ export interface CreateBroadcastParams {
   name?: string | null;
   templateName: string;
   templateLanguage?: string | null;
+  headerMediaUrl?: string | null;
   recipients: BroadcastRecipientInput[];
 }
 
 interface PlannedRecipient {
   recipientRowId: string;
+  contactId?: string;
   phone: string;
   params: string[];
 }
 
 export interface BroadcastPlan {
+  accountId?: string;
   broadcastId: string;
   templateName: string;
   templateLanguage: string;
+  headerMediaUrl?: string | null;
   phoneNumberId: string;
   accessToken: string;
   templateRow: MessageTemplate | null;
@@ -139,6 +145,36 @@ export async function createBroadcast(
     );
   }
   const templateRow = resolvedTemplate.row;
+  if (!templateRow) {
+    throw new BroadcastError(
+      'template_not_found',
+      `Template '${templateName}'${params.templateLanguage ? ` (language '${params.templateLanguage}')` : ''} was not found. Sync templates from Meta in Settings first.`,
+      400
+    );
+  }
+  if (templateRow.status && templateRow.status !== 'APPROVED') {
+    throw new BroadcastError(
+      'template_not_approved',
+      `Template '${templateName}' has status '${templateRow.status}' and cannot be sent until approved by Meta.`,
+      400
+    );
+  }
+  if (
+    templateRow.header_type &&
+    ['image', 'video', 'document'].includes(templateRow.header_type) &&
+    !params.headerMediaUrl &&
+    !templateRow.header_media_url
+  ) {
+    throw new BroadcastError(
+      'bad_request',
+      `Template '${templateName}' has a ${templateRow.header_type} header and requires header_media_url.`,
+      400
+    );
+  }
+
+  const expectedParamCount = extractVariableIndices(
+    templateRow.body_text ?? ''
+  ).length;
 
   // Resolve each recipient to a contact. Invalid phones are dropped
   // (counted as rejected) rather than aborting the whole broadcast.
@@ -154,15 +190,23 @@ export async function createBroadcast(
       rejected++;
       continue;
     }
+    const cleanParams = Array.isArray(r.params)
+      ? r.params.filter((p): p is string => typeof p === 'string')
+      : [];
+    if (cleanParams.length !== expectedParamCount) {
+      throw new BroadcastError(
+        'bad_request',
+        `Template '${templateName}' requires ${expectedParamCount} body parameter(s), but recipient '${to}' supplied ${cleanParams.length}.`,
+        400
+      );
+    }
     const { id } = await findOrCreateContact(db, accountId, auditUserId, {
       phone: to,
     });
     resolved.push({
       contactId: id,
       phone: sanitized,
-      params: Array.isArray(r.params)
-        ? r.params.filter((p): p is string => typeof p === 'string')
-        : [],
+      params: cleanParams,
     });
   }
 
@@ -202,7 +246,7 @@ export async function createBroadcast(
   // delivery plan (issue #370). The function body is atomic, so a recipient
   // failure now rolls the parent back and nothing orphaned survives.
   const { data: createdRows, error: createErr } = await db.rpc(
-    'create_broadcast_with_recipients',
+    'create_broadcast_with_recipients_v2',
     {
       p_account_id: accountId,
       p_user_id: auditUserId,
@@ -226,17 +270,27 @@ export async function createBroadcast(
   // Pair each inserted recipient row back to its phone/params by
   // contact_id — unambiguous now that duplicates are collapsed.
   const byContact = new Map(deduped.map((r) => [r.contactId, r]));
-  const planned: PlannedRecipient[] = createdRows.map(
-    (row: { recipient_id: string; contact_id: string }) => {
-      const r = byContact.get(row.contact_id)!;
-      return { recipientRowId: row.recipient_id, phone: r.phone, params: r.params };
-    }
-  );
+  const planned: PlannedRecipient[] = (
+    createdRows as Array<{ recipient_id: string; contact_id: string | null }>
+  )
+    .map((row): PlannedRecipient | null => {
+      const r = row.contact_id ? byContact.get(row.contact_id) : undefined;
+      if (!r) return null;
+      return {
+        recipientRowId: row.recipient_id,
+        contactId: r.contactId,
+        phone: r.phone,
+        params: r.params,
+      };
+    })
+    .filter((p): p is PlannedRecipient => p !== null);
 
   return {
+    accountId,
     broadcastId,
     templateName,
     templateLanguage: resolvedTemplate.language,
+    headerMediaUrl: params.headerMediaUrl ?? null,
     phoneNumberId: config.phone_number_id,
     accessToken,
     templateRow,
@@ -258,6 +312,29 @@ export async function createBroadcast(
  * here — only the terminal `status` — otherwise a manual value would
  * race and clobber the trigger-maintained counts.
  */
+async function ensureConversationId(
+  db: SupabaseClient,
+  accountId: string,
+  contactId: string
+): Promise<string | null> {
+  const { data: existing } = await db
+    .from('conversations')
+    .select('id')
+    .eq('account_id', accountId)
+    .eq('contact_id', contactId)
+    .order('last_message_at', { ascending: false, nullsFirst: false })
+    .limit(1)
+    .maybeSingle();
+  if (existing?.id) return existing.id;
+
+  const { data: created } = await db
+    .from('conversations')
+    .insert({ account_id: accountId, contact_id: contactId, status: 'open' })
+    .select('id')
+    .single();
+  return created?.id ?? null;
+}
+
 export async function deliverBroadcast(
   db: SupabaseClient,
   plan: BroadcastPlan
@@ -277,6 +354,9 @@ export async function deliverBroadcast(
           language: plan.templateLanguage,
           template: plan.templateRow ?? undefined,
           params: recipient.params,
+          messageParams: plan.headerMediaUrl
+            ? { headerMediaUrl: plan.headerMediaUrl }
+            : undefined,
         });
         sentMessageId = result.messageId;
         lastError = null;
@@ -299,6 +379,25 @@ export async function deliverBroadcast(
           error_message: null,
         })
         .eq('id', recipient.recipientRowId);
+
+      if (plan.accountId && recipient.contactId) {
+        try {
+          const conversationId = await ensureConversationId(
+            db,
+            plan.accountId,
+            recipient.contactId
+          );
+          if (conversationId) {
+            await syncBroadcastMessagesToConversation(db, {
+              accountId: plan.accountId,
+              contactId: recipient.contactId,
+              conversationId,
+            });
+          }
+        } catch (syncErr) {
+          console.error('[broadcast-core] inbox sync error:', syncErr);
+        }
+      }
     } else {
       await db
         .from('broadcast_recipients')

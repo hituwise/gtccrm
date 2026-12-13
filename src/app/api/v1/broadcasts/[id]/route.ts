@@ -34,7 +34,27 @@ export async function GET(
     }
     if (!data) return fail('not_found', 'Broadcast not found', 404);
 
-    return ok(data);
+    let errors: string[] = [];
+    if ((data.failed_count ?? 0) > 0) {
+      const { data: failedRows } = await ctx.supabase
+        .from('broadcast_recipients')
+        .select('error_message')
+        .eq('broadcast_id', id)
+        .eq('status', 'failed')
+        .not('error_message', 'is', null)
+        .limit(20);
+      if (Array.isArray(failedRows)) {
+        errors = Array.from(
+          new Set(
+            failedRows
+              .map((r) => r.error_message)
+              .filter((m): m is string => typeof m === 'string' && m.length > 0)
+          )
+        );
+      }
+    }
+
+    return ok({ ...data, errors });
   } catch (err) {
     return toApiErrorResponse(err);
   }

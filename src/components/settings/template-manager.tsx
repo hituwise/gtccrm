@@ -57,6 +57,10 @@ import {
   extractVariableIndices,
   TEMPLATE_LIMITS,
 } from '@/lib/whatsapp/template-validators';
+import {
+  TemplateSearchBar,
+  filterTemplatesByName,
+} from '@/components/templates/template-search-bar';
 
 const CATEGORIES = ['Marketing', 'Utility', 'Authentication'] as const;
 type HeaderFormat = 'none' | 'text' | 'image' | 'video' | 'document';
@@ -156,6 +160,7 @@ export function TemplateManager() {
   // Resumable-Upload handle.
   const [uploadingHeader, setUploadingHeader] = useState(false);
   const headerFileRef = useRef<HTMLInputElement>(null);
+  const [searchQuery, setSearchQuery] = useState('');
 
   // Body variable indices — `[1, 2, 3]` for "{{1}} {{2}} {{3}}". We
   // re-run the extractor on every render to keep the sample-value rows
@@ -551,8 +556,19 @@ export function TemplateManager() {
           </CardContent>
         </Card>
       ) : (
-        <div className="grid gap-3 xl:grid-cols-2">
-          {templates.map((template) => {
+        <div className="space-y-4">
+          <TemplateSearchBar value={searchQuery} onChange={setSearchQuery} />
+          {filterTemplatesByName(templates, searchQuery).length === 0 ? (
+            <Card>
+              <CardContent className="flex flex-col items-center justify-center py-10 text-center">
+                <p className="text-muted-foreground text-sm">
+                  No templates match &ldquo;{searchQuery}&rdquo;
+                </p>
+              </CardContent>
+            </Card>
+          ) : (
+            <div className="grid gap-3 xl:grid-cols-2">
+              {filterTemplatesByName(templates, searchQuery).map((template) => {
             const statusKey = template.status || 'DRAFT';
             const status = templateStatusConfig[statusKey];
             return (
@@ -661,6 +677,8 @@ export function TemplateManager() {
               </Card>
             );
           })}
+            </div>
+          )}
         </div>
       )}
 

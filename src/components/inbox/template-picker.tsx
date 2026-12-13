@@ -21,8 +21,12 @@ import {
   LayoutTemplate,
   Loader2,
 } from "lucide-react";
-import { extractVariableIndices } from "@/lib/whatsapp/template-validators";
+import { collectTemplateSlots } from "@/lib/whatsapp/template-slots";
 import { useTranslations } from "next-intl";
+import {
+  TemplateSearchBar,
+  filterTemplatesByName,
+} from "@/components/templates/template-search-bar";
 
 export interface TemplateSendValues {
   body: string[];
@@ -44,34 +48,13 @@ function renderBodyPreview(body: string, params: string[]): string {
   });
 }
 
-interface UrlButtonSlot {
-  index: number;
-  text: string;
-  url: string;
-}
-
 /**
  * Templates may need values for: body variables, a text-header
- * variable, and per-URL-button suffixes. Collect them all so the
- * send-message path doesn't 400 on missing parameters.
+ * variable, and per-URL-button suffixes. `collectTemplateSlots` owns
+ * the detection so the automation builder asks for the same values.
  */
-function collectVariableSlots(template: MessageTemplate): {
-  bodyVars: number[];
-  headerVarCount: number;
-  urlButtonSlots: UrlButtonSlot[];
-} {
-  const bodyVars = extractVariableIndices(template.body_text);
-  const headerVarCount =
-    template.header_type === "text" && template.header_content
-      ? extractVariableIndices(template.header_content).length
-      : 0;
-  const urlButtonSlots: UrlButtonSlot[] = [];
-  (template.buttons ?? []).forEach((b, i) => {
-    if (b.type === "URL" && extractVariableIndices(b.url).length > 0) {
-      urlButtonSlots.push({ index: i, text: b.text, url: b.url });
-    }
-  });
-  return { bodyVars, headerVarCount, urlButtonSlots };
+function collectVariableSlots(template: MessageTemplate) {
+  return collectTemplateSlots(template);
 }
 
 export function TemplatePicker({
@@ -87,6 +70,12 @@ export function TemplatePicker({
   const [params, setParams] = useState<string[]>([]);
   const [headerText, setHeaderText] = useState<string>("");
   const [buttonParams, setButtonParams] = useState<Record<number, string>>({});
+  const [searchQuery, setSearchQuery] = useState<string>("");
+
+  const filteredTemplates = useMemo(
+    () => filterTemplatesByName(templates, searchQuery),
+    [templates, searchQuery],
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -137,6 +126,7 @@ export function TemplatePicker({
     setParams([]);
     setHeaderText("");
     setButtonParams({});
+    setSearchQuery("");
   }
 
   function handleOpenChange(next: boolean) {
@@ -203,20 +193,30 @@ export function TemplatePicker({
         </DialogHeader>
 
         {!selected ? (
-          <div className="max-h-[60vh] space-y-2 overflow-y-auto">
-            {loading ? (
-              <div className="flex items-center justify-center py-8">
-                <Loader2 className="h-5 w-5 animate-spin text-primary" />
-              </div>
-            ) : templates.length === 0 ? (
-              <div className="rounded-md border border-border bg-background/50 p-6 text-center">
-                <p className="text-sm text-popover-foreground">{t("noApprovedTemplates")}</p>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  {t("noApprovedTemplatesHint")}
-                </p>
-              </div>
-            ) : (
-              templates.map((t) => (
+          <div className="space-y-3">
+            {!loading && templates.length > 0 && (
+              <TemplateSearchBar value={searchQuery} onChange={setSearchQuery} />
+            )}
+            <div className="max-h-[55vh] space-y-2 overflow-y-auto">
+              {loading ? (
+                <div className="flex items-center justify-center py-8">
+                  <Loader2 className="h-5 w-5 animate-spin text-primary" />
+                </div>
+              ) : templates.length === 0 ? (
+                <div className="rounded-md border border-border bg-background/50 p-6 text-center">
+                  <p className="text-sm text-popover-foreground">{t("noApprovedTemplates")}</p>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {t("noApprovedTemplatesHint")}
+                  </p>
+                </div>
+              ) : filteredTemplates.length === 0 ? (
+                <div className="rounded-md border border-border bg-background/50 p-6 text-center">
+                  <p className="text-sm text-muted-foreground">
+                    No templates match &ldquo;{searchQuery}&rdquo;
+                  </p>
+                </div>
+              ) : (
+                filteredTemplates.map((t) => (
                 <button
                   key={t.id}
                   type="button"
@@ -246,7 +246,8 @@ export function TemplatePicker({
                   </div>
                 </button>
               ))
-            )}
+              )}
+            </div>
           </div>
         ) : (
           <div className="space-y-3">

@@ -68,6 +68,10 @@ export async function POST(request: Request) {
         typeof body.template_language === 'string'
           ? body.template_language
           : null,
+      headerMediaUrl:
+        typeof body.header_media_url === 'string'
+          ? body.header_media_url
+          : null,
       recipients: recipients.map((r) => ({
         to: typeof r?.to === 'string' ? r.to : '',
         params: Array.isArray(r?.params) ? r.params : undefined,

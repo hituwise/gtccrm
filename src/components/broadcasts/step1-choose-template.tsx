@@ -1,11 +1,15 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import { MessageTemplate } from '@/types';
 import { Button } from '@/components/ui/button';
 import { Loader2, FileText, ArrowRight } from 'lucide-react';
 import { useTranslations } from 'next-intl';
+import {
+  TemplateSearchBar,
+  filterTemplatesByName,
+} from '@/components/templates/template-search-bar';
 
 const categoryColors: Record<string, string> = {
   Marketing: 'bg-purple-500/10 text-purple-400 border-purple-500/20',
@@ -25,6 +29,12 @@ export function Step1ChooseTemplate({ selectedTemplate, onSelect, onNext, onBack
   const [templates, setTemplates] = useState<MessageTemplate[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+
+  const filteredTemplates = useMemo(
+    () => filterTemplatesByName(templates, searchQuery),
+    [templates, searchQuery]
+  );
 
   useEffect(() => {
     async function fetchTemplates() {
@@ -83,8 +93,18 @@ export function Step1ChooseTemplate({ selectedTemplate, onSelect, onNext, onBack
           <p className="mt-1 text-xs text-muted-foreground">{t('chooseTemplate.createFirst')}</p>
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          {templates.map((template) => {
+        <div className="space-y-4">
+          <TemplateSearchBar value={searchQuery} onChange={setSearchQuery} />
+          {filteredTemplates.length === 0 ? (
+            <div className="flex h-36 flex-col items-center justify-center rounded-xl border border-border bg-card/50">
+              <FileText className="mb-2 h-6 w-6 text-muted-foreground" />
+              <p className="text-sm text-muted-foreground">
+                No templates match &ldquo;{searchQuery}&rdquo;
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {filteredTemplates.map((template) => {
             const isSelected = selectedTemplate?.id === template.id;
             const catColor = categoryColors[template.category] ?? categoryColors.Utility;
 
@@ -116,6 +136,8 @@ export function Step1ChooseTemplate({ selectedTemplate, onSelect, onNext, onBack
               </button>
             );
           })}
+            </div>
+          )}
         </div>
       )}
 

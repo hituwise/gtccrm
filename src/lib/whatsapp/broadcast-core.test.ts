@@ -52,7 +52,24 @@ describe('createBroadcast validation', () => {
 // Build a Supabase-shaped mock that gets createBroadcast past its config +
 // template lookups and into persistence. `rpcResult` is what the atomic
 // create_broadcast_with_recipients RPC returns.
-function makeDb(rpcResult: { data: unknown; error: unknown }) {
+function makeDb(
+  rpcResult: { data: unknown; error: unknown },
+  templateRows: Array<Record<string, unknown>> = [
+    {
+      id: 'tpl-1',
+      name: 'promo',
+      language: 'en_US',
+      status: 'APPROVED',
+      category: 'MARKETING',
+      body_text: 'Hello there!',
+      header_type: null,
+      header_content: null,
+      header_media_url: null,
+      footer_text: null,
+      buttons: null,
+    },
+  ]
+) {
   const calls = {
     rpc: [] as { name: string; args: unknown }[],
     // Incremented if the OLD non-atomic path (a direct broadcasts /
@@ -78,7 +95,8 @@ function makeDb(rpcResult: { data: unknown; error: unknown }) {
         const chain: Record<string, unknown> = {
           select: () => chain,
           eq: () => chain,
-          maybeSingle: () => Promise.resolve({ data: null, error: null }),
+          then: (resolve: (r: { data: unknown; error: null }) => unknown) =>
+            resolve({ data: templateRows, error: null }),
         };
         return chain;
       }
@@ -121,7 +139,103 @@ describe('createBroadcast recipient validation (#586)', () => {
 
     expect(plan.rejected).toBe(2);
     expect(plan.planned).toEqual([
-      { recipientRowId: 'r-1', phone: '14155550123', params: [] },
+      {
+        recipientRowId: 'r-1',
+        contactId: 'c1',
+        phone: '14155550123',
+        params: [],
+      },
+    ]);
+  });
+
+  it('rejects a non-existent template with 400', async () => {
+    const { db, calls } = makeDb({ data: [], error: null }, []);
+    await expect(
+      createBroadcast(db, 'acc', 'user', {
+        templateName: 'bogus_template',
+        recipients: [{ to: '+14155550123' }],
+      })
+    ).rejects.toMatchObject({ code: 'template_not_found', status: 400 });
+    expect(calls.rpc).toHaveLength(0);
+  });
+
+  it('rejects an unapproved template with 400', async () => {
+    const { db, calls } = makeDb(
+      { data: [], error: null },
+      [
+        {
+          id: 'tpl-1',
+          name: 'promo',
+          language: 'en_US',
+          status: 'REJECTED',
+          category: 'MARKETING',
+          body_text: 'Hello {{1}}',
+        },
+      ]
+    );
+    await expect(
+      createBroadcast(db, 'acc', 'user', {
+        templateName: 'promo',
+        recipients: [{ to: '+14155550123', params: ['Jane'] }],
+      })
+    ).rejects.toMatchObject({ code: 'template_not_approved', status: 400 });
+    expect(calls.rpc).toHaveLength(0);
+  });
+
+  it('rejects a mismatched template param count with 400', async () => {
+    const { db, calls } = makeDb(
+      { data: [], error: null },
+      [
+        {
+          id: 'tpl-1',
+          name: 'promo',
+          language: 'en_US',
+          status: 'APPROVED',
+          category: 'MARKETING',
+          body_text: 'Hi {{1}}, session {{2}} at {{3}}',
+        },
+      ]
+    );
+    await expect(
+      createBroadcast(db, 'acc', 'user', {
+        templateName: 'promo',
+        recipients: [{ to: '+14155550123', params: ['Jane'] }],
+      })
+    ).rejects.toMatchObject({ code: 'bad_request', status: 400 });
+    expect(calls.rpc).toHaveLength(0);
+  });
+
+  it('accepts multi-param recipients without flattening', async () => {
+    const { db, calls } = makeDb(
+      {
+        data: [{ broadcast_id: 'b-1', recipient_id: 'r-1', contact_id: 'c1' }],
+        error: null,
+      },
+      [
+        {
+          id: 'tpl-1',
+          name: 'promo',
+          language: 'en_US',
+          status: 'APPROVED',
+          category: 'MARKETING',
+          body_text: 'Hi {{1}}, {{2}} on {{3}}',
+        },
+      ]
+    );
+    const plan = await createBroadcast(db, 'acc', 'user', {
+      templateName: 'promo',
+      recipients: [
+        { to: '+14155550123', params: ['Jane', 'Masterclass', 'Tue'] },
+      ],
+    });
+    expect(calls.rpc).toHaveLength(1);
+    expect(plan.planned).toEqual([
+      {
+        recipientRowId: 'r-1',
+        contactId: 'c1',
+        phone: '14155550123',
+        params: ['Jane', 'Masterclass', 'Tue'],
+      },
     ]);
   });
 
@@ -150,11 +264,16 @@ describe('createBroadcast atomicity (#370)', () => {
     });
 
     expect(calls.rpc).toHaveLength(1);
-    expect(calls.rpc[0].name).toBe('create_broadcast_with_recipients');
+    expect(calls.rpc[0].name).toBe('create_broadcast_with_recipients_v2');
     expect(calls.usedDirectInsert).toBe(0);
     expect(plan.broadcastId).toBe('b-1');
     expect(plan.planned).toEqual([
-      { recipientRowId: 'r-1', phone: '14155550123', params: [] },
+      {
+        recipientRowId: 'r-1',
+        contactId: 'c1',
+        phone: '14155550123',
+        params: [],
+      },
     ]);
   });
 
