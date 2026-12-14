@@ -51,7 +51,7 @@ export async function GET(request: Request) {
     .eq('status', 'scheduled')
     .lte('scheduled_at', nowIso)
     .order('scheduled_at', { ascending: true })
-    .limit(5);
+    .limit(20);
 
   if (error) {
     return NextResponse.json({ error: error.message }, { status: 500 });
