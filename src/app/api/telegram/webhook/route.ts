@@ -6,6 +6,7 @@ import { ingestDocument, retrieveKnowledge } from '@/lib/ai/knowledge';
 import { buildTenantAiSystemPrompt } from '@/lib/ai/tenant-prompt-builder';
 import { sendTelegramMessage, sendTelegramTyping } from '@/lib/telegram/notify';
 import { engineSendText } from '@/lib/flows/meta-send';
+import { getPersistedConversationState } from '@/lib/ai/conversation-state';
 
 interface TelegramMessage {
   message_id?: number;
@@ -97,10 +98,29 @@ export async function POST(request: Request) {
           return NextResponse.json({ ok: true });
         }
 
-        const replyText =
-          action === 'approve'
-            ? 'Great news! Your 1-on-1 session slot has been approved. Our team will share the meeting link with you shortly.'
-            : 'Thank you for your patience! That time slot is currently unavailable. Could you please share another convenient day and time?';
+        let replyText: string;
+        if (action === 'approve') {
+          const [{ data: contact }, state] = await Promise.all([
+            db
+              .from('contacts')
+              .select('name')
+              .eq('id', conv.contact_id)
+              .maybeSingle(),
+            getPersistedConversationState(db, conv.id).catch(() => null),
+          ]);
+          const leadName = contact?.name || 'there';
+          const slot =
+            state?.preferredDateText ||
+            state?.preferredTimeText ||
+            'your requested slot';
+          const isGtc = state?.productKey === 'GTC';
+          replyText = isGtc
+            ? `Confirmed, ${leadName}! Your 1-on-1 GeniPlus Teachers Community (GTC) Discovery Call is approved for ${slot}. We will share your meeting link shortly before the session.`
+            : `Confirmed, ${leadName}! Your free 1-on-1 GeniPlus Kids Online Abacus Demo is approved for ${slot}. We will share your Zoom link shortly before the session.`;
+        } else {
+          replyText =
+            'Thank you for your patience! That time slot is currently unavailable. Could you please share another convenient day and time?';
+        }
 
         await engineSendText({
           accountId: conv.account_id,
