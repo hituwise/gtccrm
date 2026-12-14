@@ -5,7 +5,7 @@ import { generateReply } from '@/lib/ai/generate';
 import { ingestDocument, retrieveKnowledge } from '@/lib/ai/knowledge';
 import { buildTenantAiSystemPrompt } from '@/lib/ai/tenant-prompt-builder';
 import { sendTelegramMessage, sendTelegramTyping } from '@/lib/telegram/notify';
-import { engineSendText } from '@/lib/automations/whatsapp-sender';
+import { engineSendText } from '@/lib/flows/meta-send';
 
 interface TelegramMessage {
   message_id?: number;
