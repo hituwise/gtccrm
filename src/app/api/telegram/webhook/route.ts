@@ -45,6 +45,10 @@ export async function POST(request: Request) {
   const replySource = msg.reply_to_message?.text ?? '';
   const accMatch = replySource.match(/\[acc:([0-9a-f-]+)\]/i);
   if (!accMatch) {
+    await sendTelegramMessage(
+      'LeadPilot Bot is active.\n• Reply to any AI handoff alert to save the answer into your Knowledge Base.\n• New handoffs & unhandled questions will appear here automatically.',
+      String(msg.chat.id)
+    );
     return NextResponse.json({ ok: true });
   }
 
