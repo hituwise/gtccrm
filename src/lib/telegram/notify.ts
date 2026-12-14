@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { getPersistedConversationState } from '@/lib/ai/conversation-state';
 
 /**
  * Lightweight Telegram Bot notification helper for LeadPilot.
@@ -84,7 +85,7 @@ async function fetchLeadContext(
     };
   }
   try {
-    const [{ data: contact }, { data: state }] = await Promise.all([
+    const [{ data: contact }, state] = await Promise.all([
       contactId
         ? db
             .from('contacts')
@@ -92,19 +93,16 @@ async function fetchLeadContext(
             .eq('id', contactId)
             .maybeSingle()
         : Promise.resolve({ data: null }),
-      db
-        .from('ai_conversation_states')
-        .select('product_key, appointment_type, preferred_date_text')
-        .eq('conversation_id', conversationId)
-        .maybeSingle(),
+      getPersistedConversationState(db, conversationId).catch(() => null),
     ]);
     return {
       name: contact?.name ?? null,
       phone: contact?.phone ?? null,
-      email: contact?.email ?? null,
-      productKey: state?.product_key ?? null,
-      appointmentType: state?.appointment_type ?? null,
-      preferredDateText: state?.preferred_date_text ?? null,
+      email: contact?.email || state?.email || null,
+      productKey: state?.productKey ?? null,
+      appointmentType: state?.appointmentType ?? null,
+      preferredDateText:
+        state?.preferredDateText || state?.preferredTimeText || null,
     };
   } catch {
     return {

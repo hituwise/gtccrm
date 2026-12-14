@@ -208,11 +208,27 @@ export async function runAiActionPipeline(
   const derivedState = deriveConversationState(messages, persistedState);
 
   let primaryProductKey: ProductKey | undefined = intents.products[0];
-  if (!primaryProductKey && (persistedState?.productKey || derivedState.productKey)) {
-    primaryProductKey = (persistedState?.productKey || derivedState.productKey) as ProductKey;
-    if (!intents.products.includes(primaryProductKey)) {
-      intents.products.push(primaryProductKey);
+  const stickyProduct = (persistedState?.productKey || derivedState.productKey) as
+    | ProductKey
+    | undefined;
+  if (stickyProduct) {
+    const lowerInbound = inboundText.toLowerCase();
+    const explicitGoc = /\b(goc|genipluskids|kid|kids|child|children|son|daughter|parent)\b/i.test(
+      lowerInbound
+    );
+    const explicitGtc = /\b(gtc|teacher|teachers|academy|webinar|masterclass|community)\b/i.test(
+      lowerInbound
+    );
+    if (
+      !primaryProductKey ||
+      (stickyProduct === 'GTC' && !explicitGoc) ||
+      (stickyProduct === 'ABACUS_KIDS' && !explicitGtc)
+    ) {
+      primaryProductKey = stickyProduct;
     }
+  }
+  if (primaryProductKey && !intents.products.includes(primaryProductKey)) {
+    intents.products.unshift(primaryProductKey);
   }
 
   const activeProductConfig = primaryProductKey
