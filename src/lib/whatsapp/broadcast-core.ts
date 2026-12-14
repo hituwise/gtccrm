@@ -55,6 +55,7 @@ export interface CreateBroadcastParams {
   templateName: string;
   templateLanguage?: string | null;
   headerMediaUrl?: string | null;
+  scheduledAt?: string | null;
   recipients: BroadcastRecipientInput[];
 }
 
@@ -71,6 +72,7 @@ export interface BroadcastPlan {
   templateName: string;
   templateLanguage: string;
   headerMediaUrl?: string | null;
+  scheduledAt?: string | null;
   phoneNumberId: string;
   accessToken: string;
   templateRow: MessageTemplate | null;
@@ -245,6 +247,21 @@ export async function createBroadcast(
   // an orphaned campaign that looked like it was sending but had no
   // delivery plan (issue #370). The function body is atomic, so a recipient
   // failure now rolls the parent back and nothing orphaned survives.
+  let parsedScheduledAt: string | null = null;
+  if (params.scheduledAt) {
+    const dt = new Date(params.scheduledAt);
+    if (Number.isNaN(dt.getTime())) {
+      throw new BroadcastError(
+        'bad_request',
+        "'scheduled_at' must be a valid ISO 8601 timestamp",
+        400
+      );
+    }
+    if (dt.getTime() > Date.now()) {
+      parsedScheduledAt = dt.toISOString();
+    }
+  }
+
   const { data: createdRows, error: createErr } = await db.rpc(
     'create_broadcast_with_recipients_v2',
     {
@@ -258,6 +275,7 @@ export async function createBroadcast(
       // Frozen per-recipient params (migration 038) — without them a
       // resume of this broadcast has no way to reconstruct {{1}}.
       p_template_params: deduped.map((r) => r.params),
+      p_scheduled_at: parsedScheduledAt,
     }
   );
   if (createErr || !createdRows || createdRows.length === 0) {
@@ -291,6 +309,7 @@ export async function createBroadcast(
     templateName,
     templateLanguage: resolvedTemplate.language,
     headerMediaUrl: params.headerMediaUrl ?? null,
+    scheduledAt: parsedScheduledAt,
     phoneNumberId: config.phone_number_id,
     accessToken,
     templateRow,

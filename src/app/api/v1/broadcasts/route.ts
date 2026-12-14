@@ -72,21 +72,26 @@ export async function POST(request: Request) {
         typeof body.header_media_url === 'string'
           ? body.header_media_url
           : null,
+      scheduledAt:
+        typeof body.scheduled_at === 'string' ? body.scheduled_at : null,
       recipients: recipients.map((r) => ({
         to: typeof r?.to === 'string' ? r.to : '',
         params: Array.isArray(r?.params) ? r.params : undefined,
       })),
     });
 
-    // Fan out after the response is sent. Uses the same service-role
-    // client — no request-scoped auth needed for the Meta calls or
-    // the account-scoped row updates.
-    after(() => deliverBroadcast(ctx.supabase, plan));
+    if (!plan.scheduledAt) {
+      // Fan out after the response is sent. Uses the same service-role
+      // client — no request-scoped auth needed for the Meta calls or
+      // the account-scoped row updates.
+      after(() => deliverBroadcast(ctx.supabase, plan));
+    }
 
     return ok(
       {
         broadcast_id: plan.broadcastId,
-        status: 'sending',
+        status: plan.scheduledAt ? 'scheduled' : 'sending',
+        ...(plan.scheduledAt ? { scheduled_at: plan.scheduledAt } : {}),
         total_recipients: plan.planned.length,
         accepted: plan.planned.length,
         rejected: plan.rejected,
