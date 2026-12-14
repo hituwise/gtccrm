@@ -30,6 +30,7 @@ import { validateReplyOutput } from '@/lib/ai/validate'
 import { persistConversationState, getPersistedConversationState } from '@/lib/ai/conversation-state'
 
 import { logDecision } from './decision-logger'
+import { notifyTelegramHandoff } from '@/lib/telegram/notify'
 
 interface DispatchArgs {
   /** Tenancy key — drives config, contact, and whatsapp_config lookups. */
@@ -354,6 +355,12 @@ export async function dispatchInboundToAiReply(
         update.assigned_agent_id = config.handoffAgentId;
       }
       await db.from('conversations').update(update).eq('id', conversationId);
+      void notifyTelegramHandoff({
+        accountId,
+        conversationId,
+        lastUserMessage: userMsg,
+        reason: 'model_handoff',
+      });
       return;
     }
 
@@ -408,6 +415,12 @@ export async function dispatchInboundToAiReply(
         update.assigned_agent_id = config.handoffAgentId;
       }
       await db.from('conversations').update(update).eq('id', conversationId);
+      void notifyTelegramHandoff({
+        accountId,
+        conversationId,
+        lastUserMessage: userMsg,
+        reason: validation.reason || 'validation_failed',
+      });
 
       const fallbackMsg = config.fallback_message || DEFAULT_NEUTRAL_FALLBACK_MESSAGE;
       await engineSendText({
