@@ -208,6 +208,76 @@ export async function POST(request: Request) {
         return NextResponse.json({ ok: true });
       }
 
+      const trimmedText = msg.text.trim();
+      if (/^\/teachers$/i.test(trimmedText)) {
+        const { data: teachers } = await db
+          .from('team_teachers')
+          .select('name, program, is_active, weekly_days, daily_slots')
+          .eq('account_id', accountId)
+          .order('created_at', { ascending: true });
+
+        if (!teachers || teachers.length === 0) {
+          await sendTelegramMessage('No teachers configured yet.', String(msg.chat.id));
+        } else {
+          const list = teachers
+            .map(
+              (t) =>
+                `• ${t.name} [${t.program}] (${t.is_active ? 'Active' : 'Paused'})\n  Days: ${(t.weekly_days || []).map((d: string) => d.slice(0, 3)).join(', ')}\n  Slots: ${(t.daily_slots || []).join(', ')}`
+            )
+            .join('\n\n');
+          await sendTelegramMessage(
+            `Teachers & Demo Availability:\n\n${list}\n\nTo update slots: /teacher Name | 10:00 AM, 4:00 PM, 6:00 PM`,
+            String(msg.chat.id)
+          );
+        }
+        return NextResponse.json({ ok: true });
+      }
+
+      if (/^\/teacher\s+/i.test(trimmedText)) {
+        const payload = trimmedText.replace(/^\/teacher\s+/i, '');
+        const [rawName, rawSlots] = payload.split('|').map((s) => s.trim());
+        if (!rawName || !rawSlots) {
+          await sendTelegramMessage(
+            'Usage: /teacher Pinal Ma\'am | 10:00 AM, 4:00 PM, 6:00 PM',
+            String(msg.chat.id)
+          );
+          return NextResponse.json({ ok: true });
+        }
+        const slots = rawSlots
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const { data: existing } = await db
+          .from('team_teachers')
+          .select('id, name')
+          .eq('account_id', accountId)
+          .ilike('name', rawName)
+          .maybeSingle();
+
+        if (existing?.id) {
+          await db
+            .from('team_teachers')
+            .update({ daily_slots: slots, updated_at: new Date().toISOString() })
+            .eq('id', existing.id);
+          await sendTelegramMessage(
+            `Updated ${existing.name} slots: ${slots.join(', ')}`,
+            String(msg.chat.id)
+          );
+        } else {
+          await db.from('team_teachers').insert({
+            account_id: accountId,
+            name: rawName,
+            program: 'GOC',
+            daily_slots: slots,
+          });
+          await sendTelegramMessage(
+            `Added teacher ${rawName} with slots: ${slots.join(', ')}`,
+            String(msg.chat.id)
+          );
+        }
+        return NextResponse.json({ ok: true });
+      }
+
       const knowledge = await retrieveKnowledge(
         db,
         accountId,

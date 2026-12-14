@@ -97,6 +97,30 @@ export async function buildTenantAiSystemPrompt(
     );
   }
 
+  // 2b. Teacher / Team Demo Availability (team_teachers)
+  try {
+    const { data: teachers } = await db
+      .from('team_teachers')
+      .select('name, program, weekly_days, daily_slots, notes')
+      .eq('account_id', accountId)
+      .eq('is_active', true)
+      .order('created_at', { ascending: true });
+
+    if (Array.isArray(teachers) && teachers.length > 0) {
+      const lines = teachers.map((t) => {
+        const days = Array.isArray(t.weekly_days) ? t.weekly_days.join(', ') : 'Mon-Sat';
+        const slots = Array.isArray(t.daily_slots) ? t.daily_slots.join(', ') : '';
+        return `- **${t.name}** (${t.program}): Days: ${days} | Demo Slots: ${slots}${t.notes ? ` (${t.notes})` : ''}`;
+      });
+      parts.push(
+        `### Team & Teacher Demo Availability (Offer ONLY these slots when suggesting demo times):\n` +
+        lines.join('\n')
+      );
+    }
+  } catch {
+    // best-effort if table not present in unit test mocks
+  }
+
   // 3. Scheduling & Meeting Guidelines
   parts.push(
     `### Scheduling & Booking Rules:\n` +

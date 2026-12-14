@@ -1,5 +1,7 @@
 'use client';
 
+import { TeachersAvailabilityPanel } from '@/components/settings/teachers-availability-panel';
+
 // ============================================================
 // MembersTab — Settings → Members
 //
@@ -610,6 +612,8 @@ export function MembersTab() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <TeachersAvailabilityPanel />
     </section>
   );
 }
