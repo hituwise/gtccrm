@@ -292,7 +292,7 @@ export async function dispatchInboundToAiReply(
                 lastUserMessage: userMsg,
                 aiReply: actionPipelineResult.customerResponse,
                 calendarAction: actionPipelineResult.calendarResult?.action,
-                slotText: actionPipelineResult.calendarResult?.humanText,
+                slotText: actionPipelineResult.calendarResult?.startTime,
               });
               return;
             }
@@ -526,7 +526,7 @@ export async function dispatchInboundToAiReply(
         lastUserMessage: userMsg,
         aiReply: effectiveText,
         calendarAction: actionPipelineResult?.calendarResult?.action ?? null,
-        slotText: actionPipelineResult?.calendarResult?.humanText ?? null,
+        slotText: actionPipelineResult?.calendarResult?.startTime ?? null,
       });
     }
   } catch (err) {
