@@ -1,7 +1,9 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/automations/admin-client';
 import { loadAiConfig } from '@/lib/ai/config';
-import { ingestDocument } from '@/lib/ai/knowledge';
+import { generateReply } from '@/lib/ai/generate';
+import { ingestDocument, retrieveKnowledge } from '@/lib/ai/knowledge';
+import { buildTenantAiSystemPrompt } from '@/lib/ai/tenant-prompt-builder';
 import { sendTelegramMessage } from '@/lib/telegram/notify';
 
 interface TelegramMessage {
@@ -45,10 +47,71 @@ export async function POST(request: Request) {
   const replySource = msg.reply_to_message?.text ?? '';
   const accMatch = replySource.match(/\[acc:([0-9a-f-]+)\]/i);
   if (!accMatch) {
-    await sendTelegramMessage(
-      'LeadPilot Bot is active.\n• Reply to any AI handoff alert to save the answer into your Knowledge Base.\n• New handoffs & unhandled questions will appear here automatically.',
-      String(msg.chat.id)
-    );
+    try {
+      const db = supabaseAdmin();
+      let accountId = process.env.TELEGRAM_ACCOUNT_ID || null;
+      if (!accountId) {
+        const { data: cfg } = await db
+          .from('ai_configs')
+          .select('account_id')
+          .eq('is_active', true)
+          .limit(1)
+          .maybeSingle();
+        accountId = cfg?.account_id ?? null;
+      }
+
+      if (!accountId) {
+        await sendTelegramMessage(
+          'LeadPilot Bot is active, but no active AI config was found.',
+          String(msg.chat.id)
+        );
+        return NextResponse.json({ ok: true });
+      }
+
+      const aiConfig = await loadAiConfig(db, accountId);
+      if (!aiConfig) {
+        await sendTelegramMessage(
+          'LeadPilot AI config is not active or missing an API key.',
+          String(msg.chat.id)
+        );
+        return NextResponse.json({ ok: true });
+      }
+
+      const knowledge = await retrieveKnowledge(
+        db,
+        accountId,
+        aiConfig,
+        msg.text,
+        5
+      );
+      const { systemPrompt: basePrompt } = await buildTenantAiSystemPrompt(
+        db,
+        accountId,
+        aiConfig.systemPrompt
+      );
+      const kbSection =
+        knowledge.length > 0
+          ? `\n\n[RELEVANT KNOWLEDGE BASE EXCERPTS]:\n${knowledge.join('\n---\n')}`
+          : '';
+      const telegramPrompt = `${basePrompt}${kbSection}\n\n[TELEGRAM ADMIN CHAT]: You are chatting directly with the business owner/admin on Telegram. Answer questions using the Knowledge Base and GOC/GTC configuration, or help them test how you respond to customers.`;
+
+      const result = await generateReply({
+        config: aiConfig,
+        systemPrompt: telegramPrompt,
+        messages: [{ role: 'user', content: msg.text }],
+      });
+
+      await sendTelegramMessage(
+        result.text || 'No response generated (AI triggered handoff).',
+        String(msg.chat.id)
+      );
+    } catch (err) {
+      console.error('[telegram/webhook] direct AI chat error:', err);
+      await sendTelegramMessage(
+        'Error reaching LeadPilot AI. Check Vercel logs for details.',
+        String(msg.chat.id)
+      );
+    }
     return NextResponse.json({ ok: true });
   }
 
