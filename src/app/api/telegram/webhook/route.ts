@@ -4,7 +4,7 @@ import { loadAiConfig } from '@/lib/ai/config';
 import { generateReply } from '@/lib/ai/generate';
 import { ingestDocument, retrieveKnowledge } from '@/lib/ai/knowledge';
 import { buildTenantAiSystemPrompt } from '@/lib/ai/tenant-prompt-builder';
-import { sendTelegramMessage } from '@/lib/telegram/notify';
+import { sendTelegramMessage, sendTelegramTyping } from '@/lib/telegram/notify';
 
 interface TelegramMessage {
   message_id?: number;
@@ -48,6 +48,7 @@ export async function POST(request: Request) {
   const accMatch = replySource.match(/\[acc:([0-9a-f-]+)\]/i);
   if (!accMatch) {
     try {
+      void sendTelegramTyping(String(msg.chat.id));
       const db = supabaseAdmin();
       let accountId = process.env.TELEGRAM_ACCOUNT_ID || null;
       if (!accountId) {

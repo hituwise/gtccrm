@@ -83,3 +83,19 @@ export async function notifyTelegramBooking(args: {
 
   await sendTelegramMessage(lines.join('\n'));
 }
+
+export async function sendTelegramTyping(chatId?: string): Promise<void> {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  const targetChatId = chatId || process.env.TELEGRAM_CHAT_ID;
+  if (!token || !targetChatId) return;
+
+  try {
+    await fetch(`https://api.telegram.org/bot${token}/sendChatAction`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: targetChatId, action: 'typing' }),
+    });
+  } catch {
+    // best-effort cosmetic indicator
+  }
+}
