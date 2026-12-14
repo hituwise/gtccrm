@@ -14,36 +14,44 @@ export async function sendTelegramMessage(
   replyMarkup?: Record<string, unknown>
 ): Promise<boolean> {
   const token = process.env.TELEGRAM_BOT_TOKEN;
-  const targetChatId = chatId || process.env.TELEGRAM_CHAT_ID;
-  if (!token || !targetChatId) return false;
+  const rawChatIds = chatId || process.env.TELEGRAM_CHAT_ID;
+  if (!token || !rawChatIds) return false;
+  const targetChatIds = rawChatIds
+    .split(',')
+    .map((id) => id.trim())
+    .filter(Boolean);
+  if (targetChatIds.length === 0) return false;
 
-  try {
-    const payload: Record<string, unknown> = {
-      chat_id: targetChatId,
-      text: text.slice(0, 4000),
-      disable_web_page_preview: true,
-    };
-    if (replyMarkup) {
-      payload.reply_markup = replyMarkup;
-    }
-    const res = await fetch(
-      `https://api.telegram.org/bot${token}/sendMessage`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+  let anyOk = false;
+  for (const targetChatId of targetChatIds) {
+    try {
+      const payload: Record<string, unknown> = {
+        chat_id: targetChatId,
+        text: text.slice(0, 4000),
+        disable_web_page_preview: true,
+      };
+      if (replyMarkup) {
+        payload.reply_markup = replyMarkup;
       }
-    );
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      console.warn('[telegram] sendMessage failed:', res.status, errText);
-      return false;
+      const res = await fetch(
+        `https://api.telegram.org/bot${token}/sendMessage`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }
+      );
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        console.warn('[telegram] sendMessage failed:', res.status, errText);
+      } else {
+        anyOk = true;
+      }
+    } catch (err) {
+      console.warn('[telegram] sendMessage error:', err);
     }
-    return true;
-  } catch (err) {
-    console.warn('[telegram] sendMessage error:', err);
-    return false;
   }
+  return anyOk;
 }
 
 export async function sendTelegramTyping(chatId?: string): Promise<void> {

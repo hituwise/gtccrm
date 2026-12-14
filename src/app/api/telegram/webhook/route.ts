@@ -36,13 +36,27 @@ async function answerCallback(callbackQueryId: string, text: string) {
   }).catch(() => {});
 }
 
+function isAllowedChat(chatId: string | number | undefined): boolean {
+  if (!chatId) return false;
+  const raw = process.env.TELEGRAM_CHAT_ID;
+  if (!raw) return true;
+  const allowed = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return allowed.length === 0 || allowed.includes(String(chatId));
+}
+
 /**
  * POST /api/telegram/webhook
  *
  * Handles:
  * 1. Inline button callbacks (`approve:<convId>` / `disapprove:<convId>`).
- * 2. Replies to AI handoff alerts (`[acc:<uuid>]`) -> saves to KB.
- * 3. Direct messages -> chats with LeadPilot's OpenAI + KB agent.
+ * 2. Replies to Booking alerts (`[acc:...] [conv:...]`) -> crafts & sends
+ *    a WhatsApp message to the lead (e.g. proposing an alternate time
+ *    like `6:30`) without asking the team for credentials/email.
+ * 3. Replies to AI Handoff alerts (or `kb: ...`) -> saves Q&A to KB.
+ * 4. Direct messages -> admin assistant powered by LeadPilot OpenAI + KB.
  */
 export async function POST(request: Request) {
   const expectedSecret = process.env.TELEGRAM_WEBHOOK_SECRET;
@@ -58,13 +72,11 @@ export async function POST(request: Request) {
     callback_query?: TelegramCallbackQuery;
   } | null;
 
-  const allowedChatId = process.env.TELEGRAM_CHAT_ID;
-
   // 1. Handle Approve / Disapprove inline button clicks
   if (update?.callback_query) {
     const cb = update.callback_query;
     const chatId = cb.message?.chat?.id ? String(cb.message.chat.id) : null;
-    if (allowedChatId && chatId !== String(allowedChatId)) {
+    if (!isAllowedChat(chatId ?? undefined)) {
       return NextResponse.json({ ok: true });
     }
 
@@ -156,13 +168,14 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: true });
   }
 
-  if (allowedChatId && String(msg.chat.id) !== String(allowedChatId)) {
+  if (!isAllowedChat(msg.chat.id)) {
     return NextResponse.json({ ok: true });
   }
 
-  // 2. Direct message to Telegram bot -> LeadPilot OpenAI + KB
+  // 2. Direct message to Telegram bot -> LeadPilot OpenAI + KB (Admin mode)
   const replySource = msg.reply_to_message?.text ?? '';
   const accMatch = replySource.match(/\[acc:([0-9a-f-]+)\]/i);
+  const convMatch = replySource.match(/\[conv:([0-9a-f-]+)\]/i);
   if (!accMatch) {
     try {
       void sendTelegramTyping(String(msg.chat.id));
@@ -211,7 +224,7 @@ export async function POST(request: Request) {
         knowledge.length > 0
           ? `\n\n[RELEVANT KNOWLEDGE BASE EXCERPTS]:\n${knowledge.join('\n---\n')}`
           : '';
-      const telegramPrompt = `${basePrompt}${kbSection}\n\n[TELEGRAM ADMIN CHAT]: You are chatting directly with the business owner/admin on Telegram. Answer questions using the Knowledge Base and GOC/GTC configuration, or help them test how you respond to customers.`;
+      const telegramPrompt = `${basePrompt}${kbSection}\n\n[TELEGRAM ADMIN MODE — IMPORTANT]: You are speaking with Hitendra or his internal team on Telegram — NEVER treat them as a customer and NEVER ask them for email ID, password, kid's name, or parent name. Answer their question directly from the Knowledge Base, or if they want to propose a slot to a lead, remind them to reply directly to that lead's Telegram alert.`;
 
       const result = await generateReply({
         config: aiConfig,
@@ -220,7 +233,7 @@ export async function POST(request: Request) {
       });
 
       await sendTelegramMessage(
-        result.text || 'No response generated (AI triggered handoff).',
+        result.text || 'Done.',
         String(msg.chat.id)
       );
     } catch (err) {
@@ -233,8 +246,92 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: true });
   }
 
-  // 3. Reply to handoff alert -> Save Q&A to Knowledge Base
+  // 3. Reply to Booking alert (or non-KB reply with [conv:...]) -> propose/message lead on WhatsApp
   const accountId = accMatch[1];
+  const isBookingAlert =
+    replySource.includes('LeadPilot Booking') && !/^kb:/i.test(msg.text.trim());
+  if (isBookingAlert && convMatch) {
+    try {
+      void sendTelegramTyping(String(msg.chat.id));
+      const db = supabaseAdmin();
+      const conversationId = convMatch[1];
+      const { data: conv } = await db
+        .from('conversations')
+        .select('id, account_id, contact_id, user_id')
+        .eq('id', conversationId)
+        .maybeSingle();
+
+      if (!conv) {
+        await sendTelegramMessage(
+          'Conversation not found.',
+          String(msg.chat.id)
+        );
+        return NextResponse.json({ ok: true });
+      }
+
+      const { data: acc } = await db
+        .from('accounts')
+        .select('owner_user_id')
+        .eq('id', conv.account_id)
+        .maybeSingle();
+      const senderUserId = conv.user_id || acc?.owner_user_id;
+      if (!senderUserId) {
+        await sendTelegramMessage(
+          'Account owner not found.',
+          String(msg.chat.id)
+        );
+        return NextResponse.json({ ok: true });
+      }
+
+      const aiConfig = await loadAiConfig(db, accountId);
+      let whatsappText = msg.text.trim();
+      if (aiConfig) {
+        const crafted = await generateReply({
+          config: aiConfig,
+          systemPrompt:
+            'You are drafting a short, polite WhatsApp message to a lead on behalf of the GeniPlus team. ' +
+            'The team member gave you a short note (for example "6:30" or "not available, try 6:30 PM"). ' +
+            'Turn it into a clear, friendly WhatsApp message proposing that alternate slot and asking the lead to confirm if it works for them. ' +
+            'Do NOT ask for email/password. Keep it to 1-2 sentences.',
+          messages: [
+            {
+              role: 'user',
+              content: `Booking alert context:\n${replySource}\n\nTeam instruction:\n${msg.text.trim()}`,
+            },
+          ],
+        });
+        if (crafted.text) whatsappText = crafted.text;
+      }
+
+      await engineSendText({
+        accountId: conv.account_id,
+        userId: senderUserId,
+        conversationId: conv.id,
+        contactId: conv.contact_id,
+        text: whatsappText,
+        aiGenerated: false,
+      });
+
+      await db
+        .from('conversations')
+        .update({ ai_autoreply_disabled: false })
+        .eq('id', conv.id);
+
+      await sendTelegramMessage(
+        `Sent to lead on WhatsApp:\n"${whatsappText}"`,
+        String(msg.chat.id)
+      );
+    } catch (err) {
+      console.error('[telegram/webhook] team booking reply error:', err);
+      await sendTelegramMessage(
+        'Failed to send slot proposal to lead.',
+        String(msg.chat.id)
+      );
+    }
+    return NextResponse.json({ ok: true });
+  }
+
+  // 4. Reply to handoff alert (or kb: ...) -> Save Q&A to Knowledge Base
   const questionMatch = replySource.match(/^Question:\s*(.+)$/m);
   const question = questionMatch?.[1]?.trim() || 'Customer inquiry';
   const answer = msg.text.trim();
