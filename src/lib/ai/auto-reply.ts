@@ -225,8 +225,10 @@ export async function dispatchInboundToAiReply(
             }
             await db.from('conversations').update(update).eq('id', conversationId);
             void notifyTelegramHandoff({
+              db,
               accountId,
               conversationId,
+              contactId,
               lastUserMessage: userMsg,
               reason: 'action_handoff',
             });
@@ -282,8 +284,10 @@ export async function dispatchInboundToAiReply(
                 product: actionPipelineResult.productKey,
               });
               void notifyTelegramBooking({
+                db,
                 accountId,
                 conversationId,
+                contactId,
                 status: 'confirmed',
                 lastUserMessage: userMsg,
                 aiReply: actionPipelineResult.customerResponse,
@@ -374,8 +378,10 @@ export async function dispatchInboundToAiReply(
       }
       await db.from('conversations').update(update).eq('id', conversationId);
       void notifyTelegramHandoff({
+        db,
         accountId,
         conversationId,
+        contactId,
         lastUserMessage: userMsg,
         reason: 'model_handoff',
       });
@@ -434,8 +440,10 @@ export async function dispatchInboundToAiReply(
       }
       await db.from('conversations').update(update).eq('id', conversationId);
       void notifyTelegramHandoff({
+        db,
         accountId,
         conversationId,
+        contactId,
         lastUserMessage: userMsg,
         reason: validation.reason || 'validation_failed',
       });
@@ -510,8 +518,10 @@ export async function dispatchInboundToAiReply(
       /checking.*availability|noted your.*slot|preferred slot/i.test(effectiveText)
     ) {
       void notifyTelegramBooking({
+        db,
         accountId,
         conversationId,
+        contactId,
         status: 'pending_approval',
         lastUserMessage: userMsg,
         aiReply: effectiveText,

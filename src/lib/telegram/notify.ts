@@ -1,3 +1,5 @@
+import type { SupabaseClient } from '@supabase/supabase-js';
+
 /**
  * Lightweight Telegram Bot notification helper for LeadPilot.
  *
@@ -7,23 +9,28 @@
 
 export async function sendTelegramMessage(
   text: string,
-  chatId?: string
+  chatId?: string,
+  replyMarkup?: Record<string, unknown>
 ): Promise<boolean> {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const targetChatId = chatId || process.env.TELEGRAM_CHAT_ID;
   if (!token || !targetChatId) return false;
 
   try {
+    const payload: Record<string, unknown> = {
+      chat_id: targetChatId,
+      text: text.slice(0, 4000),
+      disable_web_page_preview: true,
+    };
+    if (replyMarkup) {
+      payload.reply_markup = replyMarkup;
+    }
     const res = await fetch(
       `https://api.telegram.org/bot${token}/sendMessage`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: targetChatId,
-          text: text.slice(0, 4000),
-          disable_web_page_preview: true,
-        }),
+        body: JSON.stringify(payload),
       }
     );
     if (!res.ok) {
@@ -36,52 +43,6 @@ export async function sendTelegramMessage(
     console.warn('[telegram] sendMessage error:', err);
     return false;
   }
-}
-
-export async function notifyTelegramHandoff(args: {
-  accountId: string;
-  conversationId: string;
-  contactName?: string | null;
-  phone?: string | null;
-  lastUserMessage?: string | null;
-  reason: string;
-}): Promise<void> {
-  const who = args.contactName || args.phone || 'Unknown contact';
-  const lines = [
-    `LeadPilot AI Handoff (${args.reason})`,
-    `Contact: ${who}${args.phone ? ` (${args.phone})` : ''}`,
-    args.lastUserMessage ? `Question: ${args.lastUserMessage}` : null,
-    '',
-    'Reply to this message to save the answer into the Knowledge Base.',
-    `[acc:${args.accountId}] [conv:${args.conversationId}]`,
-  ].filter((l): l is string => l !== null);
-
-  await sendTelegramMessage(lines.join('\n'));
-}
-
-export async function notifyTelegramBooking(args: {
-  accountId: string;
-  conversationId: string;
-  status: 'confirmed' | 'pending_approval';
-  lastUserMessage?: string | null;
-  aiReply?: string | null;
-  calendarAction?: string | null;
-  slotText?: string | null;
-}): Promise<void> {
-  const header =
-    args.status === 'confirmed'
-      ? 'LeadPilot Booking Confirmed'
-      : 'LeadPilot Booking Request (Needs Approval)';
-  const lines = [
-    header,
-    args.calendarAction ? `Action: ${args.calendarAction}` : null,
-    args.slotText ? `Slot: ${args.slotText}` : null,
-    args.lastUserMessage ? `Customer: ${args.lastUserMessage}` : null,
-    args.aiReply ? `AI Reply: ${args.aiReply}` : null,
-    `[acc:${args.accountId}] [conv:${args.conversationId}]`,
-  ].filter((l): l is string => l !== null);
-
-  await sendTelegramMessage(lines.join('\n'));
 }
 
 export async function sendTelegramTyping(chatId?: string): Promise<void> {
@@ -98,4 +59,157 @@ export async function sendTelegramTyping(chatId?: string): Promise<void> {
   } catch {
     // best-effort cosmetic indicator
   }
+}
+
+async function fetchLeadContext(
+  db: SupabaseClient | undefined,
+  contactId: string | undefined,
+  conversationId: string
+): Promise<{
+  name: string | null;
+  phone: string | null;
+  email: string | null;
+  productKey: string | null;
+  appointmentType: string | null;
+  preferredDateText: string | null;
+}> {
+  if (!db) {
+    return {
+      name: null,
+      phone: null,
+      email: null,
+      productKey: null,
+      appointmentType: null,
+      preferredDateText: null,
+    };
+  }
+  try {
+    const [{ data: contact }, { data: state }] = await Promise.all([
+      contactId
+        ? db
+            .from('contacts')
+            .select('name, phone, email')
+            .eq('id', contactId)
+            .maybeSingle()
+        : Promise.resolve({ data: null }),
+      db
+        .from('ai_conversation_states')
+        .select('product_key, appointment_type, preferred_date_text')
+        .eq('conversation_id', conversationId)
+        .maybeSingle(),
+    ]);
+    return {
+      name: contact?.name ?? null,
+      phone: contact?.phone ?? null,
+      email: contact?.email ?? null,
+      productKey: state?.product_key ?? null,
+      appointmentType: state?.appointment_type ?? null,
+      preferredDateText: state?.preferred_date_text ?? null,
+    };
+  } catch {
+    return {
+      name: null,
+      phone: null,
+      email: null,
+      productKey: null,
+      appointmentType: null,
+      preferredDateText: null,
+    };
+  }
+}
+
+export async function notifyTelegramHandoff(args: {
+  db?: SupabaseClient;
+  accountId: string;
+  conversationId: string;
+  contactId?: string;
+  contactName?: string | null;
+  phone?: string | null;
+  lastUserMessage?: string | null;
+  reason: string;
+}): Promise<void> {
+  const ctx = await fetchLeadContext(
+    args.db,
+    args.contactId,
+    args.conversationId
+  );
+  const name = args.contactName || ctx.name || 'Lead';
+  const phone = args.phone || ctx.phone;
+  const program = ctx.productKey
+    ? `${ctx.productKey}${ctx.appointmentType ? ` — ${ctx.appointmentType}` : ''}`
+    : null;
+
+  const lines = [
+    `LeadPilot AI Handoff (${args.reason})`,
+    `Lead: ${name}${phone ? ` (${phone})` : ''}`,
+    ctx.email ? `Email: ${ctx.email}` : null,
+    program ? `Program: ${program}` : null,
+    ctx.preferredDateText ? `Requested Slot: ${ctx.preferredDateText}` : null,
+    args.lastUserMessage ? `Question: ${args.lastUserMessage}` : null,
+    '',
+    'Reply to this message to save the answer into the Knowledge Base.',
+    `[acc:${args.accountId}] [conv:${args.conversationId}]`,
+  ].filter((l): l is string => l !== null);
+
+  await sendTelegramMessage(lines.join('\n'));
+}
+
+export async function notifyTelegramBooking(args: {
+  db?: SupabaseClient;
+  accountId: string;
+  conversationId: string;
+  contactId?: string;
+  status: 'confirmed' | 'pending_approval';
+  lastUserMessage?: string | null;
+  aiReply?: string | null;
+  calendarAction?: string | null;
+  slotText?: string | null;
+}): Promise<void> {
+  const ctx = await fetchLeadContext(
+    args.db,
+    args.contactId,
+    args.conversationId
+  );
+  const name = ctx.name || 'Lead';
+  const program = ctx.productKey
+    ? `${ctx.productKey}${ctx.appointmentType ? ` — ${ctx.appointmentType}` : ''}`
+    : null;
+  const slot = args.slotText || ctx.preferredDateText;
+
+  const header =
+    args.status === 'confirmed'
+      ? 'LeadPilot Booking Confirmed'
+      : 'LeadPilot Booking Approval Needed';
+
+  const lines = [
+    header,
+    `Lead: ${name}${ctx.phone ? ` (${ctx.phone})` : ''}`,
+    ctx.email ? `Email: ${ctx.email}` : null,
+    program ? `Program: ${program}` : null,
+    slot ? `Slot: ${slot}` : null,
+    args.calendarAction ? `Action: ${args.calendarAction}` : null,
+    args.lastUserMessage ? `Customer: ${args.lastUserMessage}` : null,
+    args.aiReply ? `AI Reply: ${args.aiReply}` : null,
+    `[acc:${args.accountId}] [conv:${args.conversationId}]`,
+  ].filter((l): l is string => l !== null);
+
+  const replyMarkup =
+    args.status === 'pending_approval'
+      ? {
+          inline_keyboard: [
+            [
+              {
+                text: '✅ Approve',
+                callback_data: `approve:${args.conversationId}`,
+              },
+              {
+                text: '❌ Disapprove',
+                callback_data: `disapprove:${args.conversationId}`,
+              },
+            ],
+          ],
+        }
+      : undefined;
+
+  await sendTelegramMessage(lines.join('\n'), undefined, replyMarkup);
 }

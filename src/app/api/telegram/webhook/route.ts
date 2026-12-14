@@ -5,6 +5,7 @@ import { generateReply } from '@/lib/ai/generate';
 import { ingestDocument, retrieveKnowledge } from '@/lib/ai/knowledge';
 import { buildTenantAiSystemPrompt } from '@/lib/ai/tenant-prompt-builder';
 import { sendTelegramMessage, sendTelegramTyping } from '@/lib/telegram/notify';
+import { engineSendText } from '@/lib/automations/whatsapp-sender';
 
 interface TelegramMessage {
   message_id?: number;
@@ -15,12 +16,32 @@ interface TelegramMessage {
   };
 }
 
+interface TelegramCallbackQuery {
+  id: string;
+  data?: string;
+  message?: {
+    chat?: { id?: number | string };
+    text?: string;
+  };
+}
+
+async function answerCallback(callbackQueryId: string, text: string) {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  if (!token) return;
+  await fetch(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ callback_query_id: callbackQueryId, text }),
+  }).catch(() => {});
+}
+
 /**
  * POST /api/telegram/webhook
  *
- * Receives replies from the owner's Telegram chat. When replying to an
- * AI handoff notification containing `[acc:<uuid>]`, saves the Q&A into
- * `ai_knowledge_documents` and chunks it immediately so the AI learns.
+ * Handles:
+ * 1. Inline button callbacks (`approve:<convId>` / `disapprove:<convId>`).
+ * 2. Replies to AI handoff alerts (`[acc:<uuid>]`) -> saves to KB.
+ * 3. Direct messages -> chats with LeadPilot's OpenAI + KB agent.
  */
 export async function POST(request: Request) {
   const expectedSecret = process.env.TELEGRAM_WEBHOOK_SECRET;
@@ -33,17 +54,93 @@ export async function POST(request: Request) {
 
   const update = (await request.json().catch(() => null)) as {
     message?: TelegramMessage;
+    callback_query?: TelegramCallbackQuery;
   } | null;
+
+  const allowedChatId = process.env.TELEGRAM_CHAT_ID;
+
+  // 1. Handle Approve / Disapprove inline button clicks
+  if (update?.callback_query) {
+    const cb = update.callback_query;
+    const chatId = cb.message?.chat?.id ? String(cb.message.chat.id) : null;
+    if (allowedChatId && chatId !== String(allowedChatId)) {
+      return NextResponse.json({ ok: true });
+    }
+
+    const [action, conversationId] = (cb.data ?? '').split(':');
+    if (
+      (action === 'approve' || action === 'disapprove') &&
+      conversationId
+    ) {
+      try {
+        const db = supabaseAdmin();
+        const { data: conv } = await db
+          .from('conversations')
+          .select('id, account_id, contact_id, user_id')
+          .eq('id', conversationId)
+          .maybeSingle();
+
+        if (!conv) {
+          await answerCallback(cb.id, 'Conversation not found.');
+          return NextResponse.json({ ok: true });
+        }
+
+        const { data: acc } = await db
+          .from('accounts')
+          .select('owner_user_id')
+          .eq('id', conv.account_id)
+          .maybeSingle();
+        const senderUserId = conv.user_id || acc?.owner_user_id;
+
+        if (!senderUserId) {
+          await answerCallback(cb.id, 'Account owner not found.');
+          return NextResponse.json({ ok: true });
+        }
+
+        const replyText =
+          action === 'approve'
+            ? 'Great news! Your 1-on-1 session slot has been approved. Our team will share the meeting link with you shortly.'
+            : 'Thank you for your patience! That time slot is currently unavailable. Could you please share another convenient day and time?';
+
+        await engineSendText({
+          accountId: conv.account_id,
+          userId: senderUserId,
+          conversationId: conv.id,
+          contactId: conv.contact_id,
+          text: replyText,
+          aiGenerated: false,
+        });
+
+        await answerCallback(
+          cb.id,
+          action === 'approve' ? 'Approved!' : 'Requested alternate slot!'
+        );
+        if (chatId) {
+          await sendTelegramMessage(
+            action === 'approve'
+              ? `✅ Approved & notified lead on WhatsApp (conv: ${conversationId}).`
+              : `❌ Disapproved & asked lead for an alternate slot on WhatsApp (conv: ${conversationId}).`,
+            chatId
+          );
+        }
+      } catch (err) {
+        console.error('[telegram/webhook] callback error:', err);
+        await answerCallback(cb.id, 'Failed to send WhatsApp update.');
+      }
+    }
+    return NextResponse.json({ ok: true });
+  }
+
   const msg = update?.message;
   if (!msg?.text || !msg.chat?.id) {
     return NextResponse.json({ ok: true });
   }
 
-  const allowedChatId = process.env.TELEGRAM_CHAT_ID;
   if (allowedChatId && String(msg.chat.id) !== String(allowedChatId)) {
     return NextResponse.json({ ok: true });
   }
 
+  // 2. Direct message to Telegram bot -> LeadPilot OpenAI + KB
   const replySource = msg.reply_to_message?.text ?? '';
   const accMatch = replySource.match(/\[acc:([0-9a-f-]+)\]/i);
   if (!accMatch) {
@@ -116,6 +213,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: true });
   }
 
+  // 3. Reply to handoff alert -> Save Q&A to Knowledge Base
   const accountId = accMatch[1];
   const questionMatch = replySource.match(/^Question:\s*(.+)$/m);
   const question = questionMatch?.[1]?.trim() || 'Customer inquiry';
