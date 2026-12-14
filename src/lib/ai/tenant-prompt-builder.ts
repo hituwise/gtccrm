@@ -113,7 +113,7 @@ export async function buildTenantAiSystemPrompt(
         return `- **${t.name}** (${t.program}): Days: ${days} | Demo Slots: ${slots}${t.notes ? ` (${t.notes})` : ''}`;
       });
       parts.push(
-        `### Team & Teacher Demo Availability (Offer ONLY these slots when suggesting demo times):\n` +
+        `### Team & Teacher Demo Availability (Offer ONLY slots within the next 2 days — today or tomorrow — so leads stay warm; if none fit, ask for their preferred free timing):\n` +
         lines.join('\n')
       );
     }
