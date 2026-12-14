@@ -30,7 +30,10 @@ import { validateReplyOutput } from '@/lib/ai/validate'
 import { persistConversationState, getPersistedConversationState } from '@/lib/ai/conversation-state'
 
 import { logDecision } from './decision-logger'
-import { notifyTelegramHandoff } from '@/lib/telegram/notify'
+import {
+  notifyTelegramHandoff,
+  notifyTelegramBooking,
+} from '@/lib/telegram/notify'
 
 interface DispatchArgs {
   /** Tenancy key — drives config, contact, and whatsapp_config lookups. */
@@ -221,6 +224,12 @@ export async function dispatchInboundToAiReply(
               update.assigned_agent_id = config.handoffAgentId;
             }
             await db.from('conversations').update(update).eq('id', conversationId);
+            void notifyTelegramHandoff({
+              accountId,
+              conversationId,
+              lastUserMessage: userMsg,
+              reason: 'action_handoff',
+            });
 
             const { data: claimed } = await db.rpc('claim_ai_reply_slot', {
               conversation_id: conversationId,
@@ -271,6 +280,15 @@ export async function dispatchInboundToAiReply(
                 accountId,
                 action: 'calendar_booking_confirmed',
                 product: actionPipelineResult.productKey,
+              });
+              void notifyTelegramBooking({
+                accountId,
+                conversationId,
+                status: 'confirmed',
+                lastUserMessage: userMsg,
+                aiReply: actionPipelineResult.customerResponse,
+                calendarAction: actionPipelineResult.calendarResult?.action,
+                slotText: actionPipelineResult.calendarResult?.humanText,
               });
               return;
             }
@@ -486,6 +504,21 @@ export async function dispatchInboundToAiReply(
     });
 
     logDecision('AI_RESPONDED', { conversationId, accountId });
+
+    if (
+      actionPipelineResult?.calendarResult ||
+      /checking.*availability|noted your.*slot|preferred slot/i.test(effectiveText)
+    ) {
+      void notifyTelegramBooking({
+        accountId,
+        conversationId,
+        status: 'pending_approval',
+        lastUserMessage: userMsg,
+        aiReply: effectiveText,
+        calendarAction: actionPipelineResult?.calendarResult?.action ?? null,
+        slotText: actionPipelineResult?.calendarResult?.humanText ?? null,
+      });
+    }
   } catch (err) {
     console.error('[ai auto-reply] dispatch failed:', err)
   }

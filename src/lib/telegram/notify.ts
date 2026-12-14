@@ -58,3 +58,28 @@ export async function notifyTelegramHandoff(args: {
 
   await sendTelegramMessage(lines.join('\n'));
 }
+
+export async function notifyTelegramBooking(args: {
+  accountId: string;
+  conversationId: string;
+  status: 'confirmed' | 'pending_approval';
+  lastUserMessage?: string | null;
+  aiReply?: string | null;
+  calendarAction?: string | null;
+  slotText?: string | null;
+}): Promise<void> {
+  const header =
+    args.status === 'confirmed'
+      ? 'LeadPilot Booking Confirmed'
+      : 'LeadPilot Booking Request (Needs Approval)';
+  const lines = [
+    header,
+    args.calendarAction ? `Action: ${args.calendarAction}` : null,
+    args.slotText ? `Slot: ${args.slotText}` : null,
+    args.lastUserMessage ? `Customer: ${args.lastUserMessage}` : null,
+    args.aiReply ? `AI Reply: ${args.aiReply}` : null,
+    `[acc:${args.accountId}] [conv:${args.conversationId}]`,
+  ].filter((l): l is string => l !== null);
+
+  await sendTelegramMessage(lines.join('\n'));
+}
