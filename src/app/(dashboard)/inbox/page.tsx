@@ -450,46 +450,48 @@ function InboxPageInner() {
             );
           }
         } else if (deepLinkContactId) {
-          const supabase = createClient();
-          const { data: existingConv } = await supabase
-            .from("conversations")
-            .select(INBOX_CONVERSATION_SELECT)
-            .eq("contact_id", deepLinkContactId)
-            .order("updated_at", { ascending: false })
-            .limit(1)
-            .maybeSingle();
-          if (existingConv) {
-            const norm = normalizeConversation(existingConv);
-            setConversations((prev) => [norm, ...prev.filter((c) => c.id !== norm.id)]);
-            setActiveConversation(norm);
-            setActiveContact(norm.contact ?? null);
-            setMessages([]);
-          } else {
-            const { data: contactRow } = await supabase
-              .from("contacts")
-              .select("account_id, user_id")
-              .eq("id", deepLinkContactId)
+          void (async () => {
+            const supabase = createClient();
+            const { data: existingConv } = await supabase
+              .from("conversations")
+              .select(INBOX_CONVERSATION_SELECT)
+              .eq("contact_id", deepLinkContactId)
+              .order("updated_at", { ascending: false })
+              .limit(1)
               .maybeSingle();
-            if (contactRow?.account_id) {
-              const { data: createdConv } = await supabase
-                .from("conversations")
-                .insert({
-                  account_id: contactRow.account_id,
-                  user_id: contactRow.user_id,
-                  contact_id: deepLinkContactId,
-                  status: "open",
-                })
-                .select(INBOX_CONVERSATION_SELECT)
-                .single();
-              if (createdConv) {
-                const norm = normalizeConversation(createdConv);
-                setConversations((prev) => [norm, ...prev]);
-                setActiveConversation(norm);
-                setActiveContact(norm.contact ?? null);
-                setMessages([]);
+            if (existingConv) {
+              const norm = normalizeConversation(existingConv);
+              setConversations((prev) => [norm, ...prev.filter((c) => c.id !== norm.id)]);
+              setActiveConversation(norm);
+              setActiveContact(norm.contact ?? null);
+              setMessages([]);
+            } else {
+              const { data: contactRow } = await supabase
+                .from("contacts")
+                .select("account_id, user_id")
+                .eq("id", deepLinkContactId)
+                .maybeSingle();
+              if (contactRow?.account_id) {
+                const { data: createdConv } = await supabase
+                  .from("conversations")
+                  .insert({
+                    account_id: contactRow.account_id,
+                    user_id: contactRow.user_id,
+                    contact_id: deepLinkContactId,
+                    status: "open",
+                  })
+                  .select(INBOX_CONVERSATION_SELECT)
+                  .single();
+                if (createdConv) {
+                  const norm = normalizeConversation(createdConv);
+                  setConversations((prev) => [norm, ...prev]);
+                  setActiveConversation(norm);
+                  setActiveContact(norm.contact ?? null);
+                  setMessages([]);
+                }
               }
             }
-          }
+          })();
         }
       }
     },
