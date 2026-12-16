@@ -24,7 +24,7 @@ const STAGE_TAGS: Record<string, string[]> = {
   'Demo Joined': ['DEMO_ATTENDED'],
   'Demo Done': ['DEMO_ATTENDED', 'ENROLLMENT_INTEREST'],
   'Demo Not Joined': ['DEMO_NOT_JOINED', 'FOLLOW_UP_REQUIRED'],
-  Enrolled: ['PURCHASED'],
+  Enrolled: ['goc_enrolled'],
   Lost: ['COLD_LEAD'],
 };
 
@@ -192,6 +192,20 @@ export async function applyStageTags(
       t.id,
     ])
   );
+
+  // Never send demo booking/nurture messages if contact is already goc_enrolled
+  if (stageName !== 'Enrolled') {
+    const enrolledTagId = byLower.get('goc_enrolled');
+    if (enrolledTagId) {
+      const { data: hasEnrolled } = await db
+        .from('contact_tags')
+        .select('id')
+        .eq('contact_id', contactId)
+        .eq('tag_id', enrolledTagId)
+        .maybeSingle();
+      if (hasEnrolled?.id) return;
+    }
+  }
 
   for (const tagName of tagNames) {
     const tagId = byLower.get(tagName.toLowerCase());
