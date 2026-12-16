@@ -59,6 +59,7 @@ interface StudentTag {
 interface StudentItem {
   id: string;
   contactId: string | null;
+  conversationId: string | null;
   title: string;
   stage: string;
   parentName: string;
@@ -153,6 +154,20 @@ export default function StudentsPage() {
     } catch {
       toast.error("Failed to update stage");
       void loadStudents();
+    }
+  }
+
+  async function handleNotesBlur(id: string, nextNotes: string) {
+    try {
+      const res = await fetch(`/api/students/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ notes: nextNotes }),
+      });
+      if (!res.ok) throw new Error("Failed");
+      toast.success("Remarks saved");
+    } catch {
+      toast.error("Could not save remarks");
     }
   }
 
@@ -375,11 +390,11 @@ export default function StudentsPage() {
         <table className="w-full text-left text-sm">
           <thead className="border-b border-border bg-muted/40 text-xs uppercase text-muted-foreground">
             <tr>
-              <th className="px-4 py-3">Child & City</th>
+              <th className="px-4 py-3">Child, City & Tags</th>
               <th className="px-4 py-3">Parent & WhatsApp</th>
               <th className="px-4 py-3">Demo Schedule</th>
               <th className="px-4 py-3">Stage</th>
-              <th className="px-4 py-3">Tags</th>
+              <th className="px-4 py-3">Team Remarks</th>
               <th className="px-4 py-3 text-right">Inbox</th>
             </tr>
           </thead>
@@ -418,6 +433,24 @@ export default function StudentsPage() {
                     {s.city ? (
                       <div className="text-xs text-muted-foreground">
                         {s.city}
+                      </div>
+                    ) : null}
+                    {s.tags.length > 0 ? (
+                      <div className="mt-1.5 flex flex-wrap gap-1">
+                        {s.tags.slice(0, 3).map((t) => (
+                          <Badge
+                            key={t.id}
+                            variant="outline"
+                            className="text-[10px]"
+                          >
+                            {t.name}
+                          </Badge>
+                        ))}
+                        {s.tags.length > 3 ? (
+                          <Badge variant="outline" className="text-[10px]">
+                            +{s.tags.length - 3}
+                          </Badge>
+                        ) : null}
                       </div>
                     ) : null}
                   </td>
@@ -470,27 +503,26 @@ export default function StudentsPage() {
                     </Select>
                   </td>
                   <td className="px-4 py-3">
-                    <div className="flex flex-wrap gap-1">
-                      {s.tags.slice(0, 3).map((t) => (
-                        <Badge
-                          key={t.id}
-                          variant="outline"
-                          className="text-[10px]"
-                        >
-                          {t.name}
-                        </Badge>
-                      ))}
-                      {s.tags.length > 3 ? (
-                        <Badge variant="outline" className="text-[10px]">
-                          +{s.tags.length - 3}
-                        </Badge>
-                      ) : null}
-                    </div>
+                    <Input
+                      className="h-8 min-w-[180px] text-xs"
+                      defaultValue={s.notes}
+                      placeholder="Add team remarks..."
+                      onBlur={(e) => {
+                        const val = e.target.value.trim();
+                        if (val !== (s.notes ?? "").trim()) {
+                          void handleNotesBlur(s.id, val);
+                        }
+                      }}
+                    />
                   </td>
                   <td className="px-4 py-3 text-right">
                     {s.contactId ? (
                       <Link
-                        href={`/inbox?contactId=${s.contactId}`}
+                        href={
+                          s.conversationId
+                            ? `/inbox?c=${s.conversationId}`
+                            : `/inbox?contactId=${s.contactId}`
+                        }
                         className="inline-flex items-center gap-1 rounded-md border border-border px-2.5 py-1 text-xs font-medium hover:bg-muted"
                       >
                         <MessageSquare className="h-3.5 w-3.5" />

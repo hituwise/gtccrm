@@ -34,6 +34,7 @@ export async function GET() {
           name,
           phone,
           email,
+          conversations(id, updated_at),
           contact_tags(tags(id, name, color)),
           contact_custom_values(value, custom_fields(field_name))
         )
@@ -81,9 +82,17 @@ export async function GET() {
           .map((ct) => (Array.isArray(ct.tags) ? ct.tags[0] : ct.tags))
           .filter(Boolean);
 
+        const convs = ((contact?.conversations ?? []) as Array<{
+          id: string;
+          updated_at?: string;
+        }>).sort((a, b) =>
+          (b.updated_at ?? '').localeCompare(a.updated_at ?? '')
+        );
+
         return {
           id: deal.id,
           contactId: contact?.id ?? null,
+          conversationId: convs[0]?.id ?? null,
           title: deal.title,
           stageId: deal.stage_id,
           stage: stageNameById.get(deal.stage_id as string) ?? 'New Lead',

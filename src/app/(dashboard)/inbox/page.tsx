@@ -49,6 +49,7 @@ function InboxPageInner() {
    * automatically instead of showing the empty center panel.
    */
   const deepLinkConvId = searchParams.get("c");
+  const deepLinkContactId = searchParams.get("contactId");
 
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeConversation, setActiveConversation] =
@@ -429,30 +430,18 @@ function InboxPageInner() {
       // via the ref, so realtime refreshes of the list can't snap the
       // user back to the deep-linked thread after they've navigated.
       if (
-        deepLinkConvId &&
-        autoSelectedForDeepLinkRef.current !== deepLinkConvId &&
-        loaded.length > 0
+        (deepLinkConvId || deepLinkContactId) &&
+        autoSelectedForDeepLinkRef.current !== (deepLinkConvId || deepLinkContactId)
       ) {
-        autoSelectedForDeepLinkRef.current = deepLinkConvId;
-        // If the deep-linked conversation is already the active one
-        // (e.g. because the user clicked it in the list and we
-        // router.replace()'d the URL, which made the ConversationList
-        // refetch and land us back here), do NOT re-apply it. Doing so
-        // would setMessages([]) on a thread whose messages have
-        // already been loaded by MessageThread — and because
-        // conversationId didn't change, MessageThread wouldn't
-        // refetch. The thread would read "No messages yet" until a
-        // full page reload rehydrated state from scratch.
-        if (activeConversation?.id === deepLinkConvId) return;
-        const match = loaded.find((c) => c.id === deepLinkConvId);
+        autoSelectedForDeepLinkRef.current = deepLinkConvId || deepLinkContactId;
+        if (deepLinkConvId && activeConversation?.id === deepLinkConvId) return;
+        const match = deepLinkConvId
+          ? loaded.find((c) => c.id === deepLinkConvId)
+          : loaded.find((c) => c.contact_id === deepLinkContactId);
         if (match) {
           setActiveConversation(match);
           setActiveContact(match.contact ?? null);
           setMessages([]);
-          // Mirror the optimistic unread reset that handleSelectConversation
-          // does — the user just deep-linked into this conv, treat that the
-          // same as a click. Leaves activeConversation.unread_count alone so
-          // the MessageThread reset effect still fires the server UPDATE.
           if (match.unread_count > 0) {
             setConversations((prev) =>
               prev.map((c) =>
@@ -460,10 +449,51 @@ function InboxPageInner() {
               ),
             );
           }
+        } else if (deepLinkContactId) {
+          const supabase = createClient();
+          const { data: existingConv } = await supabase
+            .from("conversations")
+            .select(INBOX_CONVERSATION_SELECT)
+            .eq("contact_id", deepLinkContactId)
+            .order("updated_at", { ascending: false })
+            .limit(1)
+            .maybeSingle();
+          if (existingConv) {
+            const norm = normalizeConversation(existingConv);
+            setConversations((prev) => [norm, ...prev.filter((c) => c.id !== norm.id)]);
+            setActiveConversation(norm);
+            setActiveContact(norm.contact ?? null);
+            setMessages([]);
+          } else {
+            const { data: contactRow } = await supabase
+              .from("contacts")
+              .select("account_id, user_id")
+              .eq("id", deepLinkContactId)
+              .maybeSingle();
+            if (contactRow?.account_id) {
+              const { data: createdConv } = await supabase
+                .from("conversations")
+                .insert({
+                  account_id: contactRow.account_id,
+                  user_id: contactRow.user_id,
+                  contact_id: deepLinkContactId,
+                  status: "open",
+                })
+                .select(INBOX_CONVERSATION_SELECT)
+                .single();
+              if (createdConv) {
+                const norm = normalizeConversation(createdConv);
+                setConversations((prev) => [norm, ...prev]);
+                setActiveConversation(norm);
+                setActiveContact(norm.contact ?? null);
+                setMessages([]);
+              }
+            }
+          }
         }
       }
     },
-    [deepLinkConvId, activeConversation?.id]
+    [deepLinkConvId, deepLinkContactId, activeConversation?.id]
   );
 
   const handleSelectConversation = useCallback(
