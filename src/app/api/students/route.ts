@@ -27,6 +27,7 @@ export async function GET() {
         stage_id,
         status,
         notes,
+        assigned_to,
         created_at,
         updated_at,
         contact:contacts(
@@ -34,7 +35,7 @@ export async function GET() {
           name,
           phone,
           email,
-          conversations(id, updated_at),
+          conversations(id, updated_at, last_inbound_at),
           contact_tags(tags(id, name, color)),
           contact_custom_values(value, custom_fields(field_name))
         )
@@ -43,6 +44,19 @@ export async function GET() {
       .eq('account_id', ctx.accountId)
       .eq('pipeline_id', pipelineId)
       .order('updated_at', { ascending: false });
+
+    const [{ data: teachers }, { data: staff }] = await Promise.all([
+      ctx.supabase
+        .from('team_teachers')
+        .select('id, name, specialization')
+        .eq('account_id', ctx.accountId)
+        .order('name', { ascending: true }),
+      ctx.supabase
+        .from('profiles')
+        .select('user_id, full_name')
+        .eq('account_id', ctx.accountId)
+        .order('full_name', { ascending: true }),
+    ]);
 
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 500 });
@@ -85,6 +99,7 @@ export async function GET() {
         const convs = ((contact?.conversations ?? []) as Array<{
           id: string;
           updated_at?: string;
+          last_inbound_at?: string | null;
         }>).sort((a, b) =>
           (b.updated_at ?? '').localeCompare(a.updated_at ?? '')
         );
@@ -93,6 +108,8 @@ export async function GET() {
           id: deal.id,
           contactId: contact?.id ?? null,
           conversationId: convs[0]?.id ?? null,
+          lastInboundAt: convs[0]?.last_inbound_at ?? null,
+          assignedTo: (deal.assigned_to as string) ?? null,
           title: deal.title,
           stageId: deal.stage_id,
           stage: stageNameById.get(deal.stage_id as string) ?? 'New Lead',
@@ -108,6 +125,10 @@ export async function GET() {
           demoDate: customMap['demo date'] ?? '',
           demoTime: customMap['demo time'] ?? '',
           assignedTeacher: customMap['assigned teacher'] ?? '',
+          demoZoomUrl: customMap['demo zoom url'] ?? '',
+          demoJoinToken: customMap['demo join token'] ?? '',
+          demoJoinedAt: customMap['demo joined at'] ?? '',
+          demoJoinCount: customMap['demo join count'] ?? '',
           erpLeadId: customMap['erp lead id'] ?? '',
           erpStatus: customMap['erp status'] ?? '',
           tags,
@@ -117,7 +138,13 @@ export async function GET() {
       }
     );
 
-    return NextResponse.json({ pipelineId, stages, students });
+    return NextResponse.json({
+      pipelineId,
+      stages,
+      students,
+      teachers: teachers ?? [],
+      staff: staff ?? [],
+    });
   } catch (err) {
     return toErrorResponse(err);
   }

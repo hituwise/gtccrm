@@ -3,11 +3,18 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
+  Calendar,
+  CheckCircle2,
+  Copy,
   GraduationCap,
+  Kanban,
+  List,
   MessageSquare,
   Plus,
   RefreshCw,
   Search,
+  Send,
+  Video,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -50,16 +57,32 @@ const STAGE_BADGE_STYLE: Record<string, string> = {
   Lost: "bg-red-500/15 text-red-400 border-red-500/30",
 };
 
+const DEFAULT_ZOOM_URL =
+  "https://us06web.zoom.us/j/86712473625?pwd=u8YwcALrd9oyvyLlSwoS8apgNMcB3o.1";
+
 interface StudentTag {
   id: string;
   name: string;
   color: string | null;
 }
 
+interface TeacherOption {
+  id: string;
+  name: string;
+  specialization?: string | null;
+}
+
+interface StaffOption {
+  user_id: string;
+  full_name: string | null;
+}
+
 interface StudentItem {
   id: string;
   contactId: string | null;
   conversationId: string | null;
+  lastInboundAt: string | null;
+  assignedTo: string | null;
   title: string;
   stage: string;
   parentName: string;
@@ -72,18 +95,52 @@ interface StudentItem {
   demoDate: string;
   demoTime: string;
   assignedTeacher: string;
+  demoZoomUrl: string;
+  demoJoinToken: string;
+  demoJoinedAt: string;
+  demoJoinCount: string;
   erpLeadId: string;
   notes: string;
   tags: StudentTag[];
+  createdAt: string;
   updatedAt: string;
+}
+
+type QuickFilter =
+  | "All"
+  | "TodayLeads"
+  | "DemoToday"
+  | "DemoTomorrow"
+  | "UpcomingDemos"
+  | "MissedDemos"
+  | "Unassigned"
+  | (typeof STAGE_ORDER)[number];
+
+function ymdToday(offsetDays = 0): string {
+  const d = new Date();
+  d.setDate(d.getDate() + offsetDays);
+  return d.toISOString().slice(0, 10);
+}
+
+function isWindow24hOpen(lastInboundAt: string | null): boolean {
+  if (!lastInboundAt) return false;
+  const ts = new Date(lastInboundAt).getTime();
+  return !Number.isNaN(ts) && Date.now() - ts < 24 * 60 * 60 * 1000;
 }
 
 export default function StudentsPage() {
   const [students, setStudents] = useState<StudentItem[]>([]);
+  const [teachers, setTeachers] = useState<TeacherOption[]>([]);
+  const [staff, setStaff] = useState<StaffOption[]>([]);
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
-  const [stageFilter, setStageFilter] = useState<string>("All");
+
+  const [viewMode, setViewMode] = useState<"normal" | "kanban">("normal");
+  const [filter, setFilter] = useState<QuickFilter>("All");
+  const [sortBy, setSortBy] = useState<"recent" | "demo_date" | "name">("recent");
+  const [teacherFilter, setTeacherFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
+
   const [addOpen, setAddOpen] = useState(false);
   const [savingNew, setSavingNew] = useState(false);
   const [newForm, setNewForm] = useState({
@@ -97,13 +154,31 @@ export default function StudentsPage() {
     stage: "New Lead",
   });
 
+  const [demoModalStudent, setDemoModalStudent] = useState<StudentItem | null>(
+    null
+  );
+  const [demoForm, setDemoForm] = useState({
+    demoDate: ymdToday(0),
+    demoTime: "5:00 PM",
+    assignedTeacher: "",
+    demoZoomUrl: DEFAULT_ZOOM_URL,
+  });
+  const [savingDemo, setSavingDemo] = useState(false);
+  const [sendingWa, setSendingWa] = useState(false);
+
   const loadStudents = useCallback(async () => {
     setLoading(true);
     try {
       const res = await fetch("/api/students", { cache: "no-store" });
       if (!res.ok) throw new Error("Failed to load students");
-      const data = (await res.json()) as { students?: StudentItem[] };
+      const data = (await res.json()) as {
+        students?: StudentItem[];
+        teachers?: TeacherOption[];
+        staff?: StaffOption[];
+      };
       setStudents(data.students ?? []);
+      setTeachers(data.teachers ?? []);
+      setStaff(data.staff ?? []);
     } catch {
       toast.error("Could not load students");
     } finally {
@@ -115,19 +190,60 @@ export default function StudentsPage() {
     void loadStudents();
   }, [loadStudents]);
 
-  const stageCounts = useMemo(() => {
-    const counts: Record<string, number> = { All: students.length };
-    for (const s of STAGE_ORDER) counts[s] = 0;
-    for (const item of students) {
-      counts[item.stage] = (counts[item.stage] ?? 0) + 1;
+  const todayStr = ymdToday(0);
+  const tomorrowStr = ymdToday(1);
+
+  const matchesQuickFilter = useCallback(
+    (item: StudentItem, f: QuickFilter): boolean => {
+      if (f === "All") return true;
+      if (f === "TodayLeads") return (item.createdAt || "").slice(0, 10) === todayStr;
+      if (f === "DemoToday") return item.demoDate === todayStr;
+      if (f === "DemoTomorrow") return item.demoDate === tomorrowStr;
+      if (f === "UpcomingDemos")
+        return Boolean(item.demoDate && item.demoDate >= todayStr && item.stage === "Demo Booked");
+      if (f === "MissedDemos")
+        return (
+          item.stage === "Demo Not Joined" ||
+          Boolean(
+            item.demoDate &&
+              item.demoDate < todayStr &&
+              item.stage === "Demo Booked"
+          )
+        );
+      if (f === "Unassigned") return !item.assignedTeacher && !item.assignedTo;
+      return item.stage === f;
+    },
+    [todayStr, tomorrowStr]
+  );
+
+  const counts = useMemo(() => {
+    const keys: QuickFilter[] = [
+      "All",
+      "TodayLeads",
+      "DemoToday",
+      "DemoTomorrow",
+      "UpcomingDemos",
+      "MissedDemos",
+      "Unassigned",
+      ...STAGE_ORDER,
+    ];
+    const out: Record<string, number> = {};
+    for (const k of keys) {
+      out[k] = students.filter((s) => matchesQuickFilter(s, k)).length;
     }
-    return counts;
-  }, [students]);
+    return out;
+  }, [students, matchesQuickFilter]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return students.filter((item) => {
-      if (stageFilter !== "All" && item.stage !== stageFilter) return false;
+    const list = students.filter((item) => {
+      if (!matchesQuickFilter(item, filter)) return false;
+      if (teacherFilter === "unassigned") {
+        if (item.assignedTeacher || item.assignedTo) return false;
+      } else if (teacherFilter !== "all") {
+        if (item.assignedTeacher !== teacherFilter && item.assignedTo !== teacherFilter)
+          return false;
+      }
       if (!q) return true;
       return (
         item.childName.toLowerCase().includes(q) ||
@@ -136,7 +252,19 @@ export default function StudentsPage() {
         item.city.toLowerCase().includes(q)
       );
     });
-  }, [students, stageFilter, search]);
+
+    return [...list].sort((a, b) => {
+      if (sortBy === "name") {
+        return (a.childName || a.title).localeCompare(b.childName || b.title);
+      }
+      if (sortBy === "demo_date") {
+        return (a.demoDate || "9999-99-99").localeCompare(
+          b.demoDate || "9999-99-99"
+        );
+      }
+      return (b.updatedAt || "").localeCompare(a.updatedAt || "");
+    });
+  }, [students, filter, teacherFilter, search, sortBy, matchesQuickFilter]);
 
   async function handleStageChange(id: string, nextStage: string) {
     setStudents((prev) =>
@@ -154,6 +282,24 @@ export default function StudentsPage() {
     } catch {
       toast.error("Failed to update stage");
       void loadStudents();
+    }
+  }
+
+  async function handleAssignTeacher(id: string, teacherName: string) {
+    const val = teacherName === "__none__" ? "" : teacherName;
+    setStudents((prev) =>
+      prev.map((s) => (s.id === id ? { ...s, assignedTeacher: val } : s))
+    );
+    try {
+      const res = await fetch(`/api/students/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ assignedTeacher: val }),
+      });
+      if (!res.ok) throw new Error("Failed");
+      toast.success(val ? `Assigned to ${val}` : "Unassigned teacher");
+    } catch {
+      toast.error("Could not assign teacher");
     }
   }
 
@@ -223,8 +369,118 @@ export default function StudentsPage() {
     }
   }
 
+  function openDemoModal(s: StudentItem) {
+    setDemoModalStudent(s);
+    setDemoForm({
+      demoDate: s.demoDate || ymdToday(0),
+      demoTime: s.demoTime || "5:00 PM",
+      assignedTeacher: s.assignedTeacher || teachers[0]?.name || "",
+      demoZoomUrl: s.demoZoomUrl || DEFAULT_ZOOM_URL,
+    });
+  }
+
+  async function handleBookDemo(e: React.FormEvent) {
+    e.preventDefault();
+    if (!demoModalStudent) return;
+    setSavingDemo(true);
+    try {
+      const res = await fetch(`/api/students/${demoModalStudent.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          stage: "Demo Booked",
+          bookDemo: true,
+          demoDate: demoForm.demoDate,
+          demoTime: demoForm.demoTime,
+          assignedTeacher: demoForm.assignedTeacher,
+          demoZoomUrl: demoForm.demoZoomUrl,
+          demoJoinToken: demoModalStudent.demoJoinToken || undefined,
+        }),
+      });
+      const data = (await res.json()) as { demoJoinToken?: string };
+      if (!res.ok) throw new Error("Failed");
+      const token = data.demoJoinToken || demoModalStudent.demoJoinToken;
+      toast.success("Demo booked & join token link ready!");
+      setDemoModalStudent((prev) =>
+        prev
+          ? {
+              ...prev,
+              stage: "Demo Booked",
+              demoDate: demoForm.demoDate,
+              demoTime: demoForm.demoTime,
+              assignedTeacher: demoForm.assignedTeacher,
+              demoZoomUrl: demoForm.demoZoomUrl,
+              demoJoinToken: token || prev.demoJoinToken,
+            }
+          : null
+      );
+      void loadStudents();
+    } catch {
+      toast.error("Could not book demo");
+    } finally {
+      setSavingDemo(false);
+    }
+  }
+
+  function getJoinUrl(token: string) {
+    const origin =
+      typeof window !== "undefined"
+        ? window.location.origin
+        : "https://leadpilot.mhitendra.in";
+    return `${origin}/d/${token}`;
+  }
+
+  async function handleSendDemoWhatsApp(mode: "text" | "template") {
+    if (!demoModalStudent?.contactId || !demoModalStudent.demoJoinToken) return;
+    const joinUrl = getJoinUrl(demoModalStudent.demoJoinToken);
+    const childName = demoModalStudent.childName || demoModalStudent.title;
+    setSendingWa(true);
+    try {
+      const payload =
+        mode === "text"
+          ? {
+              contact_id: demoModalStudent.contactId,
+              message_type: "text",
+              content_text: `Hi ${demoModalStudent.parentName || "Parent"}, ${childName}'s Live Abacus Demo Class is scheduled for ${demoForm.demoDate} at ${demoForm.demoTime}${demoForm.assignedTeacher ? ` with ${demoForm.assignedTeacher}` : ""}.\n\nJoin live here: ${joinUrl}`,
+            }
+          : {
+              contact_id: demoModalStudent.contactId,
+              message_type: "template",
+              template_name: "goc_class_live",
+              template_language: "en_US",
+              template_params: [
+                childName,
+                joinUrl,
+                `${demoForm.demoDate} ${demoForm.demoTime}`.trim(),
+              ],
+            };
+
+      const res = await fetch("/api/whatsapp/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(err.error || "WhatsApp send failed");
+      }
+      toast.success(
+        mode === "text"
+          ? "Join link sent in 24h WhatsApp window!"
+          : "Join link sent via goc_class_live template!"
+      );
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Could not send WhatsApp message"
+      );
+    } finally {
+      setSendingWa(false);
+    }
+  }
+
   return (
-    <div className="space-y-5 p-4 lg:p-6">
+    <div className="space-y-4 p-4 lg:p-6">
+      {/* Header */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h2 className="flex items-center gap-2 text-xl font-semibold">
@@ -232,12 +488,39 @@ export default function StudentsPage() {
             Students & Demo Flow
           </h2>
           <p className="text-sm text-muted-foreground">
-            Track website, ERP, and WhatsApp demo leads through enrollment—one
-            record per contact, synced with WhatsApp automations.
+            Normal & Kanban views, teacher assignment, trackable demo join links
+            (`/d/token`), and WhatsApp automations.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-md border border-border p-0.5">
+            <button
+              type="button"
+              onClick={() => setViewMode("normal")}
+              className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium ${
+                viewMode === "normal"
+                  ? "bg-primary text-primary-foreground"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              <List className="h-3.5 w-3.5" />
+              Normal
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode("kanban")}
+              className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium ${
+                viewMode === "kanban"
+                  ? "bg-primary text-primary-foreground"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              <Kanban className="h-3.5 w-3.5" />
+              Kanban
+            </button>
+          </div>
+
           <Button
             variant="outline"
             size="sm"
@@ -352,190 +635,519 @@ export default function StudentsPage() {
         </div>
       </div>
 
-      {/* Stage Filter Pills */}
-      <div className="flex flex-wrap gap-2">
-        {(["All", ...STAGE_ORDER] as const).map((stage) => {
-          const active = stageFilter === stage;
+      {/* Quick Schedule & Stage Filter Pills */}
+      <div className="flex flex-wrap gap-1.5">
+        {(
+          [
+            { key: "All", label: "All" },
+            { key: "TodayLeads", label: "⚡ Today's Leads" },
+            { key: "DemoToday", label: "🎯 Demo Today" },
+            { key: "DemoTomorrow", label: "🗓️ Demo Tomorrow" },
+            { key: "UpcomingDemos", label: "🚀 Upcoming Demos" },
+            { key: "MissedDemos", label: "⚠️ Missed Demos" },
+            { key: "Unassigned", label: "👤 Unassigned" },
+            ...STAGE_ORDER.map((s) => ({ key: s, label: s })),
+          ] as Array<{ key: QuickFilter; label: string }>
+        ).map((pill) => {
+          const active = filter === pill.key;
           return (
             <button
-              key={stage}
+              key={pill.key}
               type="button"
-              onClick={() => setStageFilter(stage)}
-              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+              onClick={() => setFilter(pill.key)}
+              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
                 active
                   ? "border-primary bg-primary text-primary-foreground"
                   : "border-border bg-card text-muted-foreground hover:bg-muted"
               }`}
             >
-              <span>{stage}</span>
-              <span className="opacity-75">({stageCounts[stage] ?? 0})</span>
+              <span>{pill.label}</span>
+              <span className="opacity-75">({counts[pill.key] ?? 0})</span>
             </button>
           );
         })}
       </div>
 
-      {/* Search */}
-      <div className="relative max-w-sm">
-        <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-        <Input
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search child, parent, phone, or city..."
-          className="pl-9"
-        />
+      {/* Search, Sort & Teacher Filter */}
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative min-w-[220px] flex-1 max-w-sm">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search child, parent, phone, or city..."
+            className="pl-9"
+          />
+        </div>
+
+        <Select
+          value={sortBy}
+          onValueChange={(v) => {
+            if (v) setSortBy(v as "recent" | "demo_date" | "name");
+          }}
+        >
+          <SelectTrigger className="h-9 w-44 text-xs">
+            <SelectValue placeholder="Sort by" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="recent">Recently Added</SelectItem>
+            <SelectItem value="demo_date">Demo Date</SelectItem>
+            <SelectItem value="name">Child Name (A–Z)</SelectItem>
+          </SelectContent>
+        </Select>
+
+        <Select
+          value={teacherFilter}
+          onValueChange={(v) => {
+            if (v) setTeacherFilter(v);
+          }}
+        >
+          <SelectTrigger className="h-9 w-48 text-xs">
+            <SelectValue placeholder="All Teachers / Staff" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All Teachers / Staff</SelectItem>
+            <SelectItem value="unassigned">Unassigned</SelectItem>
+            {teachers.map((t) => (
+              <SelectItem key={t.id} value={t.name}>
+                {t.name}
+              </SelectItem>
+            ))}
+            {staff.map((st) =>
+              st.full_name ? (
+                <SelectItem key={st.user_id} value={st.full_name}>
+                  {st.full_name}
+                </SelectItem>
+              ) : null
+            )}
+          </SelectContent>
+        </Select>
       </div>
 
-      {/* Students Table */}
-      <div className="overflow-x-auto rounded-lg border border-border bg-card">
-        <table className="w-full text-left text-sm">
-          <thead className="border-b border-border bg-muted/40 text-xs uppercase text-muted-foreground">
-            <tr>
-              <th className="px-4 py-3">Child, City & Tags</th>
-              <th className="px-4 py-3">Parent & WhatsApp</th>
-              <th className="px-4 py-3">Demo Schedule</th>
-              <th className="px-4 py-3">Stage</th>
-              <th className="px-4 py-3">Team Remarks</th>
-              <th className="px-4 py-3 text-right">Inbox</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-border">
-            {loading ? (
-              <tr>
-                <td
-                  colSpan={6}
-                  className="px-4 py-8 text-center text-muted-foreground"
-                >
-                  Loading students...
-                </td>
-              </tr>
-            ) : filtered.length === 0 ? (
-              <tr>
-                <td
-                  colSpan={6}
-                  className="px-4 py-8 text-center text-muted-foreground"
-                >
-                  No students match this filter. Click &ldquo;Pull WhatsApp
-                  Leads&rdquo; to import tagged contacts.
-                </td>
-              </tr>
-            ) : (
-              filtered.map((s) => (
-                <tr key={s.id} className="hover:bg-muted/20">
-                  <td className="px-4 py-3">
-                    <div className="font-medium text-foreground">
-                      {s.childName || s.title}
-                      {s.childAge ? (
-                        <span className="ml-1.5 text-xs text-muted-foreground">
-                          ({s.childAge})
-                        </span>
-                      ) : null}
-                    </div>
-                    {s.city ? (
-                      <div className="text-xs text-muted-foreground">
-                        {s.city}
-                      </div>
-                    ) : null}
-                    {s.tags.length > 0 ? (
-                      <div className="mt-1.5 flex flex-wrap gap-1">
-                        {s.tags.slice(0, 3).map((t) => (
-                          <Badge
-                            key={t.id}
-                            variant="outline"
-                            className="text-[10px]"
-                          >
-                            {t.name}
-                          </Badge>
-                        ))}
-                        {s.tags.length > 3 ? (
-                          <Badge variant="outline" className="text-[10px]">
-                            +{s.tags.length - 3}
+      {/* Normal View vs Kanban View */}
+      {viewMode === "kanban" ? (
+        <div className="flex gap-3 overflow-x-auto pb-4">
+          {STAGE_ORDER.map((stageName) => {
+            const colItems = filtered.filter((s) => s.stage === stageName);
+            return (
+              <div
+                key={stageName}
+                className="flex w-72 shrink-0 flex-col rounded-lg border border-border bg-muted/20"
+              >
+                <div className="flex items-center justify-between border-b border-border px-3 py-2.5">
+                  <span className="text-xs font-semibold">{stageName}</span>
+                  <Badge variant="outline" className="text-[10px]">
+                    {colItems.length}
+                  </Badge>
+                </div>
+                <div className="space-y-2 p-2 max-h-[68vh] overflow-y-auto">
+                  {colItems.map((s) => (
+                    <div
+                      key={s.id}
+                      className="space-y-2 rounded-md border border-border bg-card p-3 text-xs shadow-sm"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="font-semibold text-foreground">
+                            {s.childName || s.title}
+                            {s.childAge ? ` (${s.childAge})` : ""}
+                          </div>
+                          <div className="text-muted-foreground">
+                            {s.parentName || "—"} · {s.phone}
+                          </div>
+                          {s.city ? (
+                            <div className="text-muted-foreground">{s.city}</div>
+                          ) : null}
+                        </div>
+                        {s.demoJoinedAt ? (
+                          <Badge className="bg-emerald-500/15 text-emerald-400 border-emerald-500/30 text-[10px]">
+                            <CheckCircle2 className="mr-1 h-3 w-3" />
+                            Joined
                           </Badge>
                         ) : null}
                       </div>
-                    ) : null}
-                  </td>
-                  <td className="px-4 py-3">
-                    <div className="text-foreground">{s.parentName || "—"}</div>
-                    <div className="text-xs text-muted-foreground">
-                      {s.phone}
-                    </div>
-                  </td>
-                  <td className="px-4 py-3 text-xs text-muted-foreground">
-                    {s.demoDate || s.demoTime ? (
-                      <div className="text-foreground">
-                        {[s.demoDate, s.demoTime].filter(Boolean).join(" · ")}
+
+                      {s.demoDate ? (
+                        <div className="text-[11px] text-primary">
+                          🎯 {s.demoDate} {s.demoTime}
+                          {s.assignedTeacher ? ` · ${s.assignedTeacher}` : ""}
+                        </div>
+                      ) : null}
+
+                      <Select
+                        value={s.stage}
+                        onValueChange={(val) => {
+                          if (val) void handleStageChange(s.id, val);
+                        }}
+                      >
+                        <SelectTrigger className="h-7 text-[11px]">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {STAGE_ORDER.map((st) => (
+                            <SelectItem key={st} value={st}>
+                              {st}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+
+                      <div className="flex items-center justify-between gap-1 pt-1">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="h-7 px-2 text-[11px]"
+                          onClick={() => openDemoModal(s)}
+                        >
+                          <Video className="mr-1 h-3 w-3" />
+                          {s.demoJoinToken ? "Demo Link" : "Book Demo"}
+                        </Button>
+                        {s.contactId ? (
+                          <Link
+                            href={
+                              s.conversationId
+                                ? `/inbox?c=${s.conversationId}`
+                                : `/inbox?contactId=${s.contactId}`
+                            }
+                            className="inline-flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[11px] font-medium hover:bg-muted"
+                          >
+                            <MessageSquare className="h-3 w-3" />
+                            Chat
+                          </Link>
+                        ) : null}
                       </div>
-                    ) : null}
-                    {s.preferredSchedule ? (
-                      <div>Pref: {s.preferredSchedule}</div>
-                    ) : null}
-                    {s.assignedTeacher ? (
-                      <div>Teacher: {s.assignedTeacher}</div>
-                    ) : null}
-                    {!s.demoDate &&
-                    !s.demoTime &&
-                    !s.preferredSchedule &&
-                    !s.assignedTeacher
-                      ? "—"
-                      : null}
-                  </td>
-                  <td className="px-4 py-3">
-                    <Select
-                      value={s.stage}
-                      onValueChange={(val) => {
-                        if (val) void handleStageChange(s.id, val);
-                      }}
-                    >
-                      <SelectTrigger
-                        className={`h-8 w-40 border text-xs font-medium ${
-                          STAGE_BADGE_STYLE[s.stage] ?? ""
-                        }`}
-                      >
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {STAGE_ORDER.map((st) => (
-                          <SelectItem key={st} value={st}>
-                            {st}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </td>
-                  <td className="px-4 py-3">
-                    <Input
-                      className="h-8 min-w-[180px] text-xs"
-                      defaultValue={s.notes}
-                      placeholder="Add team remarks..."
-                      onBlur={(e) => {
-                        const val = e.target.value.trim();
-                        if (val !== (s.notes ?? "").trim()) {
-                          void handleNotesBlur(s.id, val);
-                        }
-                      }}
-                    />
-                  </td>
-                  <td className="px-4 py-3 text-right">
-                    {s.contactId ? (
-                      <Link
-                        href={
-                          s.conversationId
-                            ? `/inbox?c=${s.conversationId}`
-                            : `/inbox?contactId=${s.contactId}`
-                        }
-                        className="inline-flex items-center gap-1 rounded-md border border-border px-2.5 py-1 text-xs font-medium hover:bg-muted"
-                      >
-                        <MessageSquare className="h-3.5 w-3.5" />
-                        Chat
-                      </Link>
-                    ) : null}
+                    </div>
+                  ))}
+                  {colItems.length === 0 ? (
+                    <div className="py-6 text-center text-xs text-muted-foreground">
+                      No leads
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="overflow-x-auto rounded-lg border border-border bg-card">
+          <table className="w-full text-left text-sm">
+            <thead className="border-b border-border bg-muted/40 text-xs uppercase text-muted-foreground">
+              <tr>
+                <th className="px-4 py-3">Child, City & Tags</th>
+                <th className="px-4 py-3">Parent & WhatsApp</th>
+                <th className="px-4 py-3">Demo & Teacher</th>
+                <th className="px-4 py-3">Stage</th>
+                <th className="px-4 py-3">Team Remarks</th>
+                <th className="px-4 py-3 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border">
+              {loading ? (
+                <tr>
+                  <td
+                    colSpan={6}
+                    className="px-4 py-8 text-center text-muted-foreground"
+                  >
+                    Loading students...
                   </td>
                 </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
+              ) : filtered.length === 0 ? (
+                <tr>
+                  <td
+                    colSpan={6}
+                    className="px-4 py-8 text-center text-muted-foreground"
+                  >
+                    No students match this filter.
+                  </td>
+                </tr>
+              ) : (
+                filtered.map((s) => (
+                  <tr key={s.id} className="hover:bg-muted/20">
+                    <td className="px-4 py-3">
+                      <div className="flex items-center gap-1.5 font-medium text-foreground">
+                        <span>{s.childName || s.title}</span>
+                        {s.childAge ? (
+                          <span className="text-xs text-muted-foreground">
+                            ({s.childAge})
+                          </span>
+                        ) : null}
+                        {s.demoJoinedAt ? (
+                          <Badge className="bg-emerald-500/15 text-emerald-400 border-emerald-500/30 text-[10px]">
+                            Joined {s.demoJoinCount ? `(${s.demoJoinCount}x)` : ""}
+                          </Badge>
+                        ) : null}
+                      </div>
+                      {s.city ? (
+                        <div className="text-xs text-muted-foreground">
+                          {s.city}
+                        </div>
+                      ) : null}
+                      {s.tags.length > 0 ? (
+                        <div className="mt-1.5 flex flex-wrap gap-1">
+                          {s.tags.slice(0, 3).map((t) => (
+                            <Badge
+                              key={t.id}
+                              variant="outline"
+                              className="text-[10px]"
+                            >
+                              {t.name}
+                            </Badge>
+                          ))}
+                          {s.tags.length > 3 ? (
+                            <Badge variant="outline" className="text-[10px]">
+                              +{s.tags.length - 3}
+                            </Badge>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </td>
+                    <td className="px-4 py-3">
+                      <div className="text-foreground">{s.parentName || "—"}</div>
+                      <div className="text-xs text-muted-foreground">
+                        {s.phone}
+                      </div>
+                    </td>
+                    <td className="px-4 py-3 space-y-1.5">
+                      {s.demoDate || s.demoTime ? (
+                        <div className="text-xs font-medium text-foreground">
+                          🎯 {[s.demoDate, s.demoTime].filter(Boolean).join(" · ")}
+                        </div>
+                      ) : s.preferredSchedule ? (
+                        <div className="text-xs text-muted-foreground">
+                          Pref: {s.preferredSchedule}
+                        </div>
+                      ) : null}
+                      <Select
+                        value={s.assignedTeacher || "__none__"}
+                        onValueChange={(val) => {
+                          if (val) void handleAssignTeacher(s.id, val);
+                        }}
+                      >
+                        <SelectTrigger className="h-7 w-40 text-xs">
+                          <SelectValue placeholder="Assign teacher" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__none__">Unassigned</SelectItem>
+                          {teachers.map((t) => (
+                            <SelectItem key={t.id} value={t.name}>
+                              {t.name}
+                            </SelectItem>
+                          ))}
+                          {staff.map((st) =>
+                            st.full_name ? (
+                              <SelectItem key={st.user_id} value={st.full_name}>
+                                {st.full_name}
+                              </SelectItem>
+                            ) : null
+                          )}
+                        </SelectContent>
+                      </Select>
+                    </td>
+                    <td className="px-4 py-3">
+                      <Select
+                        value={s.stage}
+                        onValueChange={(val) => {
+                          if (val) void handleStageChange(s.id, val);
+                        }}
+                      >
+                        <SelectTrigger
+                          className={`h-8 w-40 border text-xs font-medium ${
+                            STAGE_BADGE_STYLE[s.stage] ?? ""
+                          }`}
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {STAGE_ORDER.map((st) => (
+                            <SelectItem key={st} value={st}>
+                              {st}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </td>
+                    <td className="px-4 py-3">
+                      <Input
+                        className="h-8 min-w-[160px] text-xs"
+                        defaultValue={s.notes}
+                        placeholder="Add team remarks..."
+                        onBlur={(e) => {
+                          const val = e.target.value.trim();
+                          if (val !== (s.notes ?? "").trim()) {
+                            void handleNotesBlur(s.id, val);
+                          }
+                        }}
+                      />
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      <div className="inline-flex items-center gap-1.5">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="h-8 px-2.5 text-xs"
+                          onClick={() => openDemoModal(s)}
+                        >
+                          <Calendar className="mr-1 h-3.5 w-3.5" />
+                          {s.demoJoinToken ? "Demo Link" : "Book Demo"}
+                        </Button>
+                        {s.contactId ? (
+                          <Link
+                            href={
+                              s.conversationId
+                                ? `/inbox?c=${s.conversationId}`
+                                : `/inbox?contactId=${s.contactId}`
+                            }
+                            className="inline-flex h-8 items-center gap-1 rounded-md border border-border px-2.5 text-xs font-medium hover:bg-muted"
+                          >
+                            <MessageSquare className="h-3.5 w-3.5" />
+                            Chat
+                          </Link>
+                        ) : null}
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* Book Demo & Trackable Join Link Modal */}
+      <Dialog
+        open={Boolean(demoModalStudent)}
+        onOpenChange={(open) => {
+          if (!open) setDemoModalStudent(null);
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              Book Demo — {demoModalStudent?.childName || demoModalStudent?.title}
+            </DialogTitle>
+          </DialogHeader>
+          <form onSubmit={handleBookDemo} className="space-y-3">
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <Label>Demo Date</Label>
+                <Input
+                  type="date"
+                  required
+                  value={demoForm.demoDate}
+                  onChange={(e) =>
+                    setDemoForm({ ...demoForm, demoDate: e.target.value })
+                  }
+                />
+              </div>
+              <div>
+                <Label>Demo Time</Label>
+                <Input
+                  required
+                  value={demoForm.demoTime}
+                  onChange={(e) =>
+                    setDemoForm({ ...demoForm, demoTime: e.target.value })
+                  }
+                  placeholder="5:00 PM"
+                />
+              </div>
+            </div>
+
+            <div>
+              <Label>Assign Teacher</Label>
+              <Select
+                value={demoForm.assignedTeacher || "__none__"}
+                onValueChange={(v) =>
+                  setDemoForm({
+                    ...demoForm,
+                    assignedTeacher: !v || v === "__none__" ? "" : v,
+                  })
+                }
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="Select teacher" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__none__">Unassigned</SelectItem>
+                  {teachers.map((t) => (
+                    <SelectItem key={t.id} value={t.name}>
+                      {t.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div>
+              <Label>Zoom / Classroom Join Link (Stored)</Label>
+              <Input
+                required
+                value={demoForm.demoZoomUrl}
+                onChange={(e) =>
+                  setDemoForm({ ...demoForm, demoZoomUrl: e.target.value })
+                }
+              />
+            </div>
+
+            <Button type="submit" className="w-full" disabled={savingDemo}>
+              {savingDemo
+                ? "Saving..."
+                : "Confirm Demo & Generate Trackable Link"}
+            </Button>
+          </form>
+
+          {demoModalStudent?.demoJoinToken ? (
+            <div className="mt-2 space-y-2 rounded-lg border border-border bg-muted/40 p-3 text-xs">
+              <div className="font-medium text-foreground">
+                Trackable Parent Join Link (`/d/token` → Auto-marks Demo Joined):
+              </div>
+              <div className="flex items-center gap-2">
+                <Input
+                  readOnly
+                  className="h-8 text-xs"
+                  value={getJoinUrl(demoModalStudent.demoJoinToken)}
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(
+                      getJoinUrl(demoModalStudent.demoJoinToken)
+                    );
+                    toast.success("Join link copied!");
+                  }}
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+
+              <div className="flex flex-wrap gap-2 pt-1">
+                {isWindow24hOpen(demoModalStudent.lastInboundAt) ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={sendingWa}
+                    onClick={() => void handleSendDemoWhatsApp("text")}
+                  >
+                    <Send className="mr-1.5 h-3.5 w-3.5" />
+                    Send in 24h Window
+                  </Button>
+                ) : null}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  disabled={sendingWa}
+                  onClick={() => void handleSendDemoWhatsApp("template")}
+                >
+                  <Send className="mr-1.5 h-3.5 w-3.5" />
+                  Send via `goc_class_live` Template
+                </Button>
+              </div>
+            </div>
+          ) : null}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

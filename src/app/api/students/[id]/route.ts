@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { NextResponse } from 'next/server';
 
 import { requireRole, toErrorResponse } from '@/lib/auth/account';
@@ -66,6 +67,20 @@ export async function PATCH(
     if (typeof body?.notes === 'string') {
       updates.notes = body.notes.trim() || null;
     }
+    if ('assignedTo' in (body ?? {})) {
+      updates.assigned_to =
+        typeof body?.assignedTo === 'string' && body.assignedTo.trim()
+          ? body.assignedTo.trim()
+          : null;
+    }
+
+    let generatedToken: string | undefined;
+    if (body?.bookDemo === true) {
+      generatedToken =
+        typeof body?.demoJoinToken === 'string' && body.demoJoinToken.trim()
+          ? body.demoJoinToken.trim()
+          : randomBytes(6).toString('hex');
+    }
 
     const { error: updateErr } = await ctx.supabase
       .from('deals')
@@ -104,6 +119,9 @@ export async function PATCH(
           typeof body?.assignedTeacher === 'string'
             ? body.assignedTeacher
             : undefined,
+        'Demo Zoom URL':
+          typeof body?.demoZoomUrl === 'string' ? body.demoZoomUrl : undefined,
+        'Demo Join Token': generatedToken,
         'ERP Status': stageName,
       });
 
@@ -117,7 +135,11 @@ export async function PATCH(
       }
     }
 
-    return NextResponse.json({ ok: true, stage: stageName });
+    return NextResponse.json({
+      ok: true,
+      stage: stageName,
+      demoJoinToken: generatedToken,
+    });
   } catch (err) {
     return toErrorResponse(err);
   }
