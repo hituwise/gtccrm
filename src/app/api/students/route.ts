@@ -35,7 +35,7 @@ export async function GET() {
           name,
           phone,
           email,
-          conversations(id, updated_at, last_inbound_at),
+          conversations(id, updated_at, last_message_at),
           contact_tags(tags(id, name, color)),
           contact_custom_values(value, custom_fields(field_name))
         )
@@ -48,8 +48,9 @@ export async function GET() {
     const [{ data: teachers }, { data: staff }] = await Promise.all([
       ctx.supabase
         .from('team_teachers')
-        .select('id, name, specialization')
+        .select('id, name, program')
         .eq('account_id', ctx.accountId)
+        .eq('is_active', true)
         .order('name', { ascending: true }),
       ctx.supabase
         .from('profiles')
@@ -99,7 +100,7 @@ export async function GET() {
         const convs = ((contact?.conversations ?? []) as Array<{
           id: string;
           updated_at?: string;
-          last_inbound_at?: string | null;
+          last_message_at?: string | null;
         }>).sort((a, b) =>
           (b.updated_at ?? '').localeCompare(a.updated_at ?? '')
         );
@@ -108,7 +109,7 @@ export async function GET() {
           id: deal.id,
           contactId: contact?.id ?? null,
           conversationId: convs[0]?.id ?? null,
-          lastInboundAt: convs[0]?.last_inbound_at ?? null,
+          lastInboundAt: convs[0]?.last_message_at ?? null,
           assignedTo: (deal.assigned_to as string) ?? null,
           title: deal.title,
           stageId: deal.stage_id,
