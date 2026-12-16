@@ -93,6 +93,19 @@ export async function executeCheckAvailability(
     Boolean(referenceDate),
   );
 
+  // Never book or confirm a slot whose start time is already in the past
+  const nowMs = (referenceDate || new Date()).getTime();
+  if (new Date(slot.startTime).getTime() <= nowMs + 5 * 60 * 1000) {
+    return {
+      available: false,
+      startTime: slot.startTime,
+      endTime: slot.endTime,
+      humanText: slot.humanText,
+      durationMinutes,
+      conflictReason: 'Requested time has already passed',
+    };
+  }
+
   const hasCredentials = Boolean(
     calConfig?.is_active &&
     (calConfig.service_account_key || calConfig.oauth_credentials)

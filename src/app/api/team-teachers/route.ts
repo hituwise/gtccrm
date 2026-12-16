@@ -24,7 +24,7 @@ export async function POST(request: Request) {
     const { supabase, accountId } = await requireRole('agent');
     const body = (await request.json().catch(() => null)) as {
       name?: string;
-      program?: 'GOC' | 'GTC' | 'BOTH';
+      program?: string;
       weekly_days?: string[];
       daily_slots?: string[];
       notes?: string | null;
@@ -35,10 +35,8 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Teacher name is required' }, { status: 400 });
     }
 
-    const program =
-      body?.program && ['GOC', 'GTC', 'BOTH'].includes(body.program)
-        ? body.program
-        : 'GOC';
+    const rawProgram = body?.program?.trim();
+    const program = rawProgram ? rawProgram.slice(0, 100) : 'GOC';
 
     const { data, error } = await supabase
       .from('team_teachers')
@@ -72,7 +70,7 @@ export async function PATCH(request: Request) {
     const body = (await request.json().catch(() => null)) as {
       id?: string;
       name?: string;
-      program?: 'GOC' | 'GTC' | 'BOTH';
+      program?: string;
       is_active?: boolean;
       weekly_days?: string[];
       daily_slots?: string[];
@@ -87,8 +85,8 @@ export async function PATCH(request: Request) {
     if (typeof body.name === 'string' && body.name.trim()) {
       patch.name = body.name.trim();
     }
-    if (body.program && ['GOC', 'GTC', 'BOTH'].includes(body.program)) {
-      patch.program = body.program;
+    if (typeof body.program === 'string' && body.program.trim()) {
+      patch.program = body.program.trim().slice(0, 100);
     }
     if (typeof body.is_active === 'boolean') {
       patch.is_active = body.is_active;

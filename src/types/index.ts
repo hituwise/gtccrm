@@ -1,5 +1,5 @@
-import type { AccountRole } from "@/lib/auth/roles";
-import type { InteractiveMessagePayload } from "@/lib/whatsapp/interactive";
+import type { AccountRole } from '@/lib/auth/roles';
+import type { InteractiveMessagePayload } from '@/lib/whatsapp/interactive';
 
 export type {
   InteractiveMessagePayload,
@@ -8,7 +8,7 @@ export type {
   InteractiveButton,
   InteractiveListRow,
   InteractiveListSection,
-} from "@/lib/whatsapp/interactive";
+} from '@/lib/whatsapp/interactive';
 
 export interface Profile {
   id: string;
@@ -87,7 +87,7 @@ export interface AccountInvitation {
   id: string;
   account_id: string;
   /** Roles offered via invite — owner is never offered. */
-  role: Exclude<AccountRole, "owner">;
+  role: Exclude<AccountRole, 'owner'>;
   created_by_user_id: string | null;
   label: string | null;
   created_at: string;
@@ -129,6 +129,9 @@ export interface Contact {
   /** Lead temperature classified by AI Agent Action System (cold, warm, hot) */
   lead_temperature?: 'cold' | 'warm' | 'hot' | null;
   lead_score_events?: string[];
+  /** Set when the contact replied with a STOP-style keyword (migration
+   *  053). Suppresses nurture/automation sends. */
+  opted_out_at?: string | null;
 }
 
 export interface Tag {
@@ -233,7 +236,8 @@ export type ContentType =
   | 'template'
   /** Customer tapped a reply button or list row on a message we sent. */
   | 'interactive';
-export type MessageStatus = 'sending' | 'sent' | 'delivered' | 'read' | 'failed';
+export type MessageStatus =
+  'sending' | 'sent' | 'delivered' | 'read' | 'failed';
 
 export interface Message {
   id: string;
@@ -416,8 +420,10 @@ export interface Deal {
   assignee?: Profile;
 }
 
-export type BroadcastStatus = 'draft' | 'scheduled' | 'sending' | 'sent' | 'failed';
-export type RecipientStatus = 'pending' | 'sent' | 'delivered' | 'read' | 'replied' | 'failed';
+export type BroadcastStatus =
+  'draft' | 'scheduled' | 'sending' | 'sent' | 'failed';
+export type RecipientStatus =
+  'pending' | 'sent' | 'delivered' | 'read' | 'replied' | 'failed';
 
 export interface MetaBillingDetails {
   connected: boolean;
@@ -476,7 +482,6 @@ export interface BillingTransaction {
   broadcast_id?: string | null;
   created_at: string;
 }
-
 
 export interface Broadcast {
   id: string;
@@ -620,7 +625,16 @@ export type SendListStepConfig = InteractiveMessagePayload;
 export interface SendTemplateStepConfig {
   template_name: string;
   language?: string;
+  /**
+   * Body values keyed by the template's positional variable ("1", "2", …).
+   * Values are literal text or `{{ vars.* }}` tokens resolved at send
+   * time (e.g. `{{vars.name}}`, `{{vars.custom_<fieldIdNoDashes>}}`).
+   */
   variables?: Record<string, string>;
+  /** Value for a text header's `{{1}}`, same token rules as `variables`. */
+  header_variable?: string;
+  /** URL-button suffixes keyed by the button's index in `buttons`. */
+  button_variables?: Record<string, string>;
 }
 
 export interface TagStepConfig {
@@ -658,10 +672,7 @@ export interface WaitStepConfig {
 }
 
 export type ConditionSubject =
-  | 'contact_field'
-  | 'tag_presence'
-  | 'message_content'
-  | 'time_of_day';
+  'contact_field' | 'tag_presence' | 'message_content' | 'time_of_day';
 
 export interface ConditionStepConfig {
   subject: ConditionSubject;
@@ -769,3 +780,67 @@ export interface QuickReply {
 // Google Calendar & Bookings (migration 045)
 // ============================================================
 export * from './calendar';
+
+// ============================================================
+// Google Sheets lead sources (migration 053)
+// ============================================================
+
+/** Contact columns a sheet can be mapped onto. */
+export type SheetColumnKey =
+  | 'phone'
+  | 'name'
+  | 'email'
+  | 'company'
+  | 'tags'
+  /** Not stored on the contact — used for the `lead_since` cutoff. */
+  | 'date';
+
+/** Contact column → sheet header name. */
+export type SheetColumnMap = Partial<Record<SheetColumnKey, string>>;
+
+export interface SheetLeadSource {
+  id: string;
+  account_id: string;
+  created_by: string | null;
+  name: string;
+  sheet_url: string;
+  spreadsheet_id: string;
+  gid: string;
+  header_row: number;
+  column_map: SheetColumnMap;
+  default_country: string;
+  tag_id: string | null;
+  save_extra_fields: boolean;
+  sync_interval_minutes: number;
+  /** Skip rows dated before this day (`YYYY-MM-DD`); needs a `date` mapping. */
+  lead_since: string | null;
+  is_active: boolean;
+  last_synced_at: string | null;
+  last_status: 'success' | 'partial' | 'failed' | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+  /** Hydrated by the sources list route. */
+  tag?: { id: string; name: string; color: string } | null;
+  last_run?: SheetLeadRun | null;
+}
+
+export interface SheetLeadRun {
+  id: string;
+  source_id: string;
+  account_id: string;
+  status: 'running' | 'success' | 'partial' | 'failed';
+  rows_total: number;
+  inserted: number;
+  updated: number;
+  skipped: number;
+  invalid: number;
+  enrolled: number;
+  /** Rows dropped by the `lead_since` cutoff. */
+  filtered: number;
+  triggered_by: 'manual' | 'cron' | 'api';
+  error: string | null;
+  details: { errors?: { row: number; phone?: string; reason: string }[] };
+  started_at: string;
+  finished_at: string | null;
+}

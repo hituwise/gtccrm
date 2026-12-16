@@ -3,6 +3,13 @@
 import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import { parseBroadcastCsv } from '@/lib/broadcast-csv';
+import {
+  type ContactDateFilter,
+  type DateBounds,
+  resolveBrowserTimeZone,
+  resolveDateBounds,
+} from '@/lib/contacts/date-filter';
+import { DateFilterControls } from '@/components/contacts/date-filter-controls';
 import { CustomField, Tag } from '@/types';
 import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
@@ -34,6 +41,7 @@ interface AudienceConfig {
   customField?: CustomFieldFilter;
   csvContacts?: { phone: string; name?: string }[];
   excludeTagIds?: string[];
+  dateFilter?: ContactDateFilter;
 }
 
 interface Step2Props {
@@ -41,6 +49,32 @@ interface Step2Props {
   onUpdate: (audience: AudienceConfig) => void;
   onNext: () => void;
   onBack: () => void;
+}
+
+/**
+ * Count contacts by id inside a date range. The audience estimate is
+ * built from id sets, so the lead-added window has to be applied to
+ * those ids rather than to the whole table. Chunked to stay under
+ * PostgREST's IN-clause limit.
+ */
+async function countContactsInRange(
+  supabase: ReturnType<typeof createClient>,
+  ids: string[],
+  bounds: DateBounds
+): Promise<number> {
+  let total = 0;
+  const CHUNK = 200;
+  for (let i = 0; i < ids.length; i += CHUNK) {
+    let query = supabase
+      .from('contacts')
+      .select('id', { count: 'exact', head: true })
+      .in('id', ids.slice(i, i + CHUNK));
+    if (bounds.gte) query = query.gte('created_at', bounds.gte);
+    if (bounds.lte) query = query.lte('created_at', bounds.lte);
+    const { count } = await query;
+    total += count ?? 0;
+  }
+  return total;
 }
 
 export function Step2SelectAudience({
@@ -145,6 +179,18 @@ export function Step2SelectAudience({
     try {
       const supabase = createClient();
 
+      const bounds = resolveDateBounds(
+        audience.dateFilter,
+        resolveBrowserTimeZone()
+      );
+      const leadBounds =
+        audience.dateFilter?.field === 'lead_added' ? bounds : null;
+      const tagBounds =
+        audience.dateFilter?.field === 'tag_added' &&
+        (audience.tagIds?.length ?? 0) > 0
+          ? bounds
+          : null;
+
       // Base query — produces the superset before exclude is applied.
       let baseIds: Set<string> | null = null; // null means "all contacts"
 
@@ -161,11 +207,22 @@ export function Step2SelectAudience({
         while (true) {
           const { data } = await supabase
             .from('contact_tags')
-            .select('contact_id')
+            .select('contact_id, created_at')
             .in('tag_id', audience.tagIds)
             .range(from, from + PAGE_SIZE - 1);
           if (!data || data.length === 0) break;
-          for (const r of data) tagContactIds.push(r.contact_id);
+          for (const r of data) {
+            // Tag-added window: only assignments inside the range count.
+            if (tagBounds) {
+              const at = new Date(r.created_at as string).getTime();
+              if (Number.isNaN(at)) continue;
+              if (tagBounds.gte && at < new Date(tagBounds.gte).getTime())
+                continue;
+              if (tagBounds.lte && at > new Date(tagBounds.lte).getTime())
+                continue;
+            }
+            tagContactIds.push(r.contact_id);
+          }
           if (data.length < PAGE_SIZE) break;
           from += PAGE_SIZE;
         }
@@ -231,12 +288,21 @@ export function Step2SelectAudience({
         const effective = [...baseIds].filter(
           (id) => !excludeSet?.has(id),
         );
-        setEstimatedCount(effective.length);
+        if (leadBounds && effective.length > 0) {
+          setEstimatedCount(
+            await countContactsInRange(supabase, effective, leadBounds)
+          );
+        } else {
+          setEstimatedCount(effective.length);
+        }
       } else {
         // "All" — fetch the total, then subtract exclude set if any.
-        const { count } = await supabase
+        let query = supabase
           .from('contacts')
           .select('*', { count: 'exact', head: true });
+        if (leadBounds?.gte) query = query.gte('created_at', leadBounds.gte);
+        if (leadBounds?.lte) query = query.lte('created_at', leadBounds.lte);
+        const { count } = await query;
         const total = count ?? 0;
         setEstimatedCount(excludeSet ? Math.max(0, total - excludeSet.size) : total);
       }
@@ -249,6 +315,7 @@ export function Step2SelectAudience({
     audience.customField,
     audience.csvContacts,
     audience.excludeTagIds,
+    audience.dateFilter,
   ]);
 
   useEffect(() => {
@@ -293,7 +360,16 @@ export function Step2SelectAudience({
     const updated = current.includes(tagId)
       ? current.filter((id) => id !== tagId)
       : [...current, tagId];
-    onUpdate({ ...audience, tagIds: updated });
+    onUpdate({
+      ...audience,
+      tagIds: updated,
+      // "Tag added" needs a tag to ask about; drop it when the last one
+      // is removed instead of silently filtering on nothing.
+      dateFilter:
+        updated.length === 0 && audience.dateFilter?.field === 'tag_added'
+          ? undefined
+          : audience.dateFilter,
+    });
   }
 
   function toggleExcludeTag(tagId: string) {
@@ -352,6 +428,14 @@ export function Step2SelectAudience({
                       : undefined,
                   csvContacts:
                     option.type === 'csv' ? audience.csvContacts : undefined,
+                  // CSV rows are synthetic and have no dates; and "tag
+                  // added" stops making sense outside the tag audience.
+                  dateFilter:
+                    option.type === 'csv' ||
+                    (option.type !== 'tags' &&
+                      audience.dateFilter?.field === 'tag_added')
+                      ? undefined
+                      : audience.dateFilter,
                 })
               }
               className={`flex items-start gap-3 rounded-xl border p-4 text-left transition-all ${
@@ -413,6 +497,20 @@ export function Step2SelectAudience({
               })}
             </div>
           )}
+        </div>
+      )}
+
+      {audience.type !== 'csv' && (
+        <div className="rounded-xl border border-border bg-card/50 p-4">
+          <DateFilterControls
+            value={audience.dateFilter ?? null}
+            onChange={(next) =>
+              onUpdate({ ...audience, dateFilter: next ?? undefined })
+            }
+            allowTagAdded={
+              audience.type === 'tags' && (audience.tagIds?.length ?? 0) > 0
+            }
+          />
         </div>
       )}
 

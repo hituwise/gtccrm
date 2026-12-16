@@ -70,6 +70,35 @@ export async function sendTelegramTyping(chatId?: string): Promise<void> {
   }
 }
 
+function resolveCohortBadge(args: {
+  productKey?: string | null;
+  appointmentType?: string | null;
+  tagNames?: string[];
+  titleOrText?: string | null;
+}): 'GOC' | 'GTC' | null {
+  const haystack = [
+    args.productKey,
+    args.appointmentType,
+    args.titleOrText,
+    ...(args.tagNames ?? []),
+  ]
+    .filter(Boolean)
+    .join(' ');
+  if (/\b(?:gtc|gtcpw|gtc_nurture|teacher|masterclass)\b/i.test(haystack)) {
+    return 'GTC';
+  }
+  if (/\b(?:goc|goc_nurture|abacus_kids|abacus demo|kids|2-day)\b/i.test(haystack)) {
+    return 'GOC';
+  }
+  return null;
+}
+
+function formatCohortDetail(cohort: 'GOC' | 'GTC' | null): string | null {
+  if (cohort === 'GTC') return 'GTC (GeniPlus Teachers Community)';
+  if (cohort === 'GOC') return 'GOC (GeniPlus Online Classes)';
+  return null;
+}
+
 async function fetchLeadContext(
   db: SupabaseClient | undefined,
   contactId: string | undefined,
@@ -81,6 +110,7 @@ async function fetchLeadContext(
   productKey: string | null;
   appointmentType: string | null;
   preferredDateText: string | null;
+  tagNames: string[];
 }> {
   if (!db) {
     return {
@@ -90,10 +120,11 @@ async function fetchLeadContext(
       productKey: null,
       appointmentType: null,
       preferredDateText: null,
+      tagNames: [],
     };
   }
   try {
-    const [{ data: contact }, state] = await Promise.all([
+    const [{ data: contact }, { data: tagRows }, state] = await Promise.all([
       contactId
         ? db
             .from('contacts')
@@ -101,8 +132,19 @@ async function fetchLeadContext(
             .eq('id', contactId)
             .maybeSingle()
         : Promise.resolve({ data: null }),
+      contactId
+        ? db
+            .from('contact_tags')
+            .select('tags(name)')
+            .eq('contact_id', contactId)
+        : Promise.resolve({ data: [] }),
       getPersistedConversationState(db, conversationId).catch(() => null),
     ]);
+    const tagNames: string[] = [];
+    for (const row of (tagRows ?? []) as Array<{ tags?: { name?: string } | Array<{ name?: string }> | null }>) {
+      const t = Array.isArray(row.tags) ? row.tags[0] : row.tags;
+      if (t?.name) tagNames.push(t.name);
+    }
     return {
       name: contact?.name ?? null,
       phone: contact?.phone ?? null,
@@ -111,6 +153,7 @@ async function fetchLeadContext(
       appointmentType: state?.appointmentType ?? null,
       preferredDateText:
         state?.preferredDateText || state?.preferredTimeText || null,
+      tagNames,
     };
   } catch {
     return {
@@ -120,6 +163,7 @@ async function fetchLeadContext(
       productKey: null,
       appointmentType: null,
       preferredDateText: null,
+      tagNames: [],
     };
   }
 }
@@ -141,16 +185,28 @@ export async function notifyTelegramHandoff(args: {
   );
   const name = args.contactName || ctx.name || 'Lead';
   const phone = args.phone || ctx.phone;
-  const program = ctx.productKey
-    ? `${ctx.productKey}${ctx.appointmentType ? ` — ${ctx.appointmentType}` : ''}`
-    : null;
+  const cohort = resolveCohortBadge({
+    productKey: ctx.productKey,
+    appointmentType: ctx.appointmentType,
+    tagNames: ctx.tagNames,
+    titleOrText: args.lastUserMessage,
+  });
+  const cohortLabel = formatCohortDetail(cohort);
+  const program =
+    cohortLabel ||
+    (ctx.productKey
+      ? `${ctx.productKey}${ctx.appointmentType ? ` — ${ctx.appointmentType}` : ''}`
+      : null);
+  const tagBadge = cohort ? `[${cohort}] ` : '';
 
   const lines = [
-    `LeadPilot AI Handoff (${args.reason})`,
+    `${tagBadge}LeadPilot AI Handoff (${args.reason})`,
     `Lead: ${name}${phone ? ` (${phone})` : ''}`,
     ctx.email ? `Email: ${ctx.email}` : null,
     program ? `Program: ${program}` : null,
-    ctx.preferredDateText ? `Requested Slot: ${ctx.preferredDateText}` : null,
+    ctx.preferredDateText
+      ? `Requested Slot: ${ctx.preferredDateText}${cohort ? ` [${cohort}]` : ''}`
+      : null,
     args.lastUserMessage ? `Question: ${args.lastUserMessage}` : null,
     '',
     'Reply to this message to save the answer into the Knowledge Base.',
@@ -177,22 +233,32 @@ export async function notifyTelegramBooking(args: {
     args.conversationId
   );
   const name = ctx.name || 'Lead';
-  const program = ctx.productKey
-    ? `${ctx.productKey}${ctx.appointmentType ? ` — ${ctx.appointmentType}` : ''}`
-    : null;
+  const cohort = resolveCohortBadge({
+    productKey: ctx.productKey,
+    appointmentType: ctx.appointmentType,
+    tagNames: ctx.tagNames,
+    titleOrText: `${args.lastUserMessage ?? ''} ${args.aiReply ?? ''}`,
+  });
+  const cohortLabel = formatCohortDetail(cohort);
+  const program =
+    cohortLabel ||
+    (ctx.productKey
+      ? `${ctx.productKey}${ctx.appointmentType ? ` — ${ctx.appointmentType}` : ''}`
+      : null);
   const slot = args.slotText || ctx.preferredDateText;
+  const tagBadge = cohort ? `[${cohort}] ` : '';
 
   const header =
     args.status === 'confirmed'
-      ? 'LeadPilot Booking Confirmed'
-      : 'LeadPilot Booking Approval Needed';
+      ? `${tagBadge}LeadPilot Booking Confirmed`
+      : `${tagBadge}LeadPilot Booking Approval Needed`;
 
   const lines = [
     header,
     `Lead: ${name}${ctx.phone ? ` (${ctx.phone})` : ''}`,
     ctx.email ? `Email: ${ctx.email}` : null,
     program ? `Program: ${program}` : null,
-    slot ? `Slot: ${slot}` : null,
+    slot ? `Slot: ${slot}${cohort ? ` [${cohort}]` : ''}` : null,
     args.calendarAction ? `Action: ${args.calendarAction}` : null,
     args.lastUserMessage ? `Customer: ${args.lastUserMessage}` : null,
     args.aiReply ? `AI Reply: ${args.aiReply}` : null,

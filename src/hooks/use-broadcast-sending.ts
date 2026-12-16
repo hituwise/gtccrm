@@ -8,6 +8,12 @@ import {
   batchRetryDelayMs,
 } from '@/lib/broadcast-retry';
 import { normalizeKey } from '@/lib/contacts/dedupe';
+import {
+  resolveBrowserTimeZone,
+  resolveDateBounds,
+  type ContactDateFilter,
+  type DateBounds,
+} from '@/lib/contacts/date-filter';
 import { Contact, MessageTemplate, BroadcastRecipient } from '@/types';
 
 export type CustomFieldOperator = 'is' | 'is_not' | 'contains';
@@ -25,6 +31,11 @@ export interface AudienceConfig {
   csvContacts?: { phone: string; name?: string }[];
   /** Contacts carrying any of these tags are subtracted from the result. */
   excludeTagIds?: string[];
+  /**
+   * Narrow the audience by date: "lead added" (`contacts.created_at`)
+   * or "tag added" (`contact_tags.created_at` for one of `tagIds`).
+   */
+  dateFilter?: ContactDateFilter;
 }
 
 /**
@@ -170,16 +181,32 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
   async function resolveAudience(audience: AudienceConfig): Promise<Contact[]> {
     const supabase = createClient();
 
+    // A half-filled filter narrows nothing. "Tag added" without a tag
+    // is impossible to honour, so it is ignored too.
+    const bounds = resolveDateBounds(
+      audience.dateFilter,
+      resolveBrowserTimeZone()
+    );
+    const leadBounds =
+      audience.dateFilter?.field === 'lead_added' ? bounds : null;
+    const tagBounds =
+      audience.dateFilter?.field === 'tag_added' && audience.tagIds?.length
+        ? bounds
+        : null;
+
     let contacts: Contact[] = [];
 
     if (audience.type === 'all') {
       let from = 0;
       while (true) {
-        const { data, error } = await supabase
+        let query = supabase
           .from('contacts')
           .select('*')
           .order('id', { ascending: true })
           .range(from, from + POSTGREST_PAGE_SIZE - 1);
+        if (leadBounds?.gte) query = query.gte('created_at', leadBounds.gte);
+        if (leadBounds?.lte) query = query.lte('created_at', leadBounds.lte);
+        const { data, error } = await query;
         if (error) throw new Error(`Failed to fetch contacts: ${error.message}`);
         if (!data || data.length === 0) break;
         contacts.push(...data);
@@ -196,7 +223,7 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
       while (true) {
         const { data: contactTags, error: tagError } = await supabase
           .from('contact_tags')
-          .select('contact_id')
+          .select('contact_id, created_at')
           .in('tag_id', audience.tagIds)
           .range(from, from + POSTGREST_PAGE_SIZE - 1);
 
@@ -204,7 +231,19 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
           throw new Error(`Failed to fetch contact tags: ${tagError.message}`);
 
         if (!contactTags || contactTags.length === 0) break;
-        for (const ct of contactTags) allContactIds.push(ct.contact_id);
+        for (const ct of contactTags) {
+          // "Tag added" is the moment this contact entered the segment;
+          // a row outside the window simply does not belong.
+          if (tagBounds) {
+            const at = new Date(ct.created_at as string).getTime();
+            if (Number.isNaN(at)) continue;
+            if (tagBounds.gte && at < new Date(tagBounds.gte).getTime())
+              continue;
+            if (tagBounds.lte && at > new Date(tagBounds.lte).getTime())
+              continue;
+          }
+          allContactIds.push(ct.contact_id);
+        }
         if (contactTags.length < POSTGREST_PAGE_SIZE) break;
         from += POSTGREST_PAGE_SIZE;
       }
@@ -214,16 +253,23 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
         const ID_CHUNK = 500;
         for (let i = 0; i < uniqueContactIds.length; i += ID_CHUNK) {
           const slice = uniqueContactIds.slice(i, i + ID_CHUNK);
-          const { data, error } = await supabase
+          let query = supabase
             .from('contacts')
             .select('*')
             .in('id', slice);
+          if (leadBounds?.gte) query = query.gte('created_at', leadBounds.gte);
+          if (leadBounds?.lte) query = query.lte('created_at', leadBounds.lte);
+          const { data, error } = await query;
           if (error) throw new Error(`Failed to fetch contacts: ${error.message}`);
           contacts.push(...(data ?? []));
         }
       }
     } else if (audience.type === 'custom_field' && audience.customField) {
-      contacts = await resolveCustomFieldAudience(supabase, audience.customField);
+      contacts = await resolveCustomFieldAudience(
+        supabase,
+        audience.customField,
+        leadBounds
+      );
     } else if (audience.type === 'csv' && audience.csvContacts) {
       contacts = await upsertCsvContacts(supabase, audience.csvContacts);
     }
@@ -350,6 +396,7 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
   async function resolveCustomFieldAudience(
     supabase: ReturnType<typeof createClient>,
     filter: CustomFieldFilter,
+    leadBounds: DateBounds | null = null,
   ): Promise<Contact[]> {
     const { fieldId, operator, value } = filter;
 
@@ -385,10 +432,13 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
     const ID_CHUNK = 500;
     for (let i = 0; i < contactIds.length; i += ID_CHUNK) {
       const slice = contactIds.slice(i, i + ID_CHUNK);
-      const { data, error } = await supabase
+      let query = supabase
         .from('contacts')
         .select('*')
         .in('id', slice);
+      if (leadBounds?.gte) query = query.gte('created_at', leadBounds.gte);
+      if (leadBounds?.lte) query = query.lte('created_at', leadBounds.lte);
+      const { data, error } = await query;
       if (error) throw new Error(`Failed to fetch contacts: ${error.message}`);
       contacts.push(...(data ?? []));
     }

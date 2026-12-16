@@ -1,53 +1,57 @@
-import { NextResponse, after } from 'next/server'
-import { createClient } from '@supabase/supabase-js'
-import { decrypt, encrypt, isLegacyFormat } from '@/lib/whatsapp/encryption'
-import { getMediaUrl } from '@/lib/whatsapp/meta-api'
-import { mirrorInboundMedia } from '@/lib/whatsapp/mirror-inbound-media'
-import { normalizePhone } from '@/lib/whatsapp/phone-utils'
+import { NextResponse, after } from 'next/server';
+import { createClient } from '@supabase/supabase-js';
+import { decrypt, encrypt, isLegacyFormat } from '@/lib/whatsapp/encryption';
+import { getMediaUrl } from '@/lib/whatsapp/meta-api';
+import { mirrorInboundMedia } from '@/lib/whatsapp/mirror-inbound-media';
+import { normalizePhone } from '@/lib/whatsapp/phone-utils';
 import {
   hasUsableIdentity,
   identityDisplayName,
   resolveInboundIdentity,
   type WaContactPayload,
   type WaIdentity,
-} from '@/lib/whatsapp/wa-identity'
-import { findExistingContact, isUniqueViolation } from '@/lib/contacts/dedupe'
-import { reopenClosedConversation } from '@/lib/conversations/reopen'
-import { verifyMetaWebhookSignature } from '@/lib/whatsapp/webhook-signature'
-import { runAutomationsForTrigger } from '@/lib/automations/engine'
-import { dispatchInboundToFlows } from '@/lib/flows/engine'
-import { dispatchInboundToAiReply } from '@/lib/ai/auto-reply'
-import { dispatchWebhookEvent } from '@/lib/webhooks/deliver'
-import { isOptOutMessage } from '@/lib/whatsapp/compliance'
-import { logDecision } from '@/lib/ai/decision-logger'
-import { dispatchPushNotificationForInboundMessage } from '@/lib/notifications/web-push-server'
+} from '@/lib/whatsapp/wa-identity';
+import { findExistingContact, isUniqueViolation } from '@/lib/contacts/dedupe';
+import { reopenClosedConversation } from '@/lib/conversations/reopen';
+import { verifyMetaWebhookSignature } from '@/lib/whatsapp/webhook-signature';
+import { runAutomationsForTrigger } from '@/lib/automations/engine';
+import {
+  cancelPendingExecutionsForContact,
+  markContactOptedOut,
+} from '@/lib/automations/stop';
+import { dispatchInboundToFlows } from '@/lib/flows/engine';
+import { dispatchInboundToAiReply } from '@/lib/ai/auto-reply';
+import { dispatchWebhookEvent } from '@/lib/webhooks/deliver';
+import { isOptOutMessage } from '@/lib/whatsapp/compliance';
+import { logDecision } from '@/lib/ai/decision-logger';
+import { dispatchPushNotificationForInboundMessage } from '@/lib/notifications/web-push-server';
 import {
   handleTemplateWebhookChange,
   isTemplateWebhookField,
-} from '@/lib/whatsapp/template-webhook'
-import { syncBroadcastMessagesToConversation } from '@/lib/whatsapp/broadcast-inbox-sync'
+} from '@/lib/whatsapp/template-webhook';
+import { syncBroadcastMessagesToConversation } from '@/lib/whatsapp/broadcast-inbox-sync';
 
 // The `after()` callback in POST runs within this route's max duration.
 // Inbound processing can fan out to per-media Meta verification calls, so
 // give it headroom beyond the platform default (Vercel clamps this to the
 // plan's ceiling). Tune as needed.
-export const maxDuration = 60
+export const maxDuration = 60;
 
 // Lazy-initialized to avoid build-time crash when env vars are missing
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-let _adminClient: any = null
+let _adminClient: any = null;
 function supabaseAdmin() {
   if (!_adminClient) {
     _adminClient = createClient(
       process.env.NEXT_PUBLIC_SUPABASE_URL!,
       process.env.SUPABASE_SERVICE_ROLE_KEY!
-    )
+    );
   }
-  return _adminClient
+  return _adminClient;
 }
 
 interface WhatsAppMessage {
-  id: string
+  id: string;
   /**
    * Sender's phone number. **Optional since Meta's username rollout** —
    * a sender who has adopted a WhatsApp username and has no recent
@@ -55,21 +59,31 @@ interface WhatsAppMessage {
    * at all, identified only by `from_user_id` (issue #519). See
    * `@/lib/whatsapp/wa-identity`.
    */
-  from?: string
+  from?: string;
   /** Sender's business-scoped user ID (BSUID). */
-  from_user_id?: string
+  from_user_id?: string;
   /** Sender's portfolio-level BSUID. */
-  from_parent_user_id?: string
-  timestamp: string
-  type: string
-  text?: { body: string }
-  image?: { id: string; mime_type: string; caption?: string }
-  video?: { id: string; mime_type: string; caption?: string }
-  document?: { id: string; mime_type: string; filename?: string; caption?: string }
-  audio?: { id: string; mime_type: string }
-  sticker?: { id: string; mime_type: string }
-  location?: { latitude: number; longitude: number; name?: string; address?: string }
-  reaction?: { message_id: string; emoji: string }
+  from_parent_user_id?: string;
+  timestamp: string;
+  type: string;
+  text?: { body: string };
+  image?: { id: string; mime_type: string; caption?: string };
+  video?: { id: string; mime_type: string; caption?: string };
+  document?: {
+    id: string;
+    mime_type: string;
+    filename?: string;
+    caption?: string;
+  };
+  audio?: { id: string; mime_type: string };
+  sticker?: { id: string; mime_type: string };
+  location?: {
+    latitude: number;
+    longitude: number;
+    name?: string;
+    address?: string;
+  };
+  reaction?: { message_id: string; emoji: string };
   /**
    * Set when the customer taps a button or list row on an interactive
    * message we sent. `button_reply.id` / `list_reply.id` is whatever id
@@ -77,10 +91,10 @@ interface WhatsAppMessage {
    * to advance the per-contact run.
    */
   interactive?: {
-    type: 'button_reply' | 'list_reply'
-    button_reply?: { id: string; title: string }
-    list_reply?: { id: string; title: string; description?: string }
-  }
+    type: 'button_reply' | 'list_reply';
+    button_reply?: { id: string; title: string };
+    list_reply?: { id: string; title: string; description?: string };
+  };
   /**
    * Set when the customer taps a QUICK_REPLY button on a *template*
    * message — a broadcast, or any template send. Meta uses a different
@@ -89,94 +103,94 @@ interface WhatsAppMessage {
    * in `button.payload` (Meta's own template editor doesn't ask for a
    * payload and mirrors the label into it).
    */
-  button?: { text?: string; payload?: string }
+  button?: { text?: string; payload?: string };
   /** Present when the customer swipe-replies to one of our messages. */
-  context?: { id: string }
+  context?: { id: string };
 }
 
 /** One entry of a failed status's `errors` array, as Meta sends it. */
 interface MetaStatusError {
-  code: number
-  title: string
-  message?: string
-  error_data?: { details?: string }
-  href?: string
+  code: number;
+  title: string;
+  message?: string;
+  error_data?: { details?: string };
+  href?: string;
 }
 
 interface WhatsAppWebhookEntry {
-  id: string
+  id: string;
   changes: Array<{
     value: {
-      messaging_product: string
+      messaging_product: string;
       metadata: {
-        display_phone_number: string
-        phone_number_id: string
-      }
+        display_phone_number: string;
+        phone_number_id: string;
+      };
       contacts?: Array<{
-        profile: { name?: string; username?: string }
+        profile: { name?: string; username?: string };
         /** Absent for a username-only sender — see WhatsAppMessage.from. */
-        wa_id?: string
-        user_id?: string
-        parent_user_id?: string
-      }>
-      messages?: WhatsAppMessage[]
+        wa_id?: string;
+        user_id?: string;
+        parent_user_id?: string;
+      }>;
+      messages?: WhatsAppMessage[];
       statuses?: Array<{
-        id: string
-        status: string
-        timestamp: string
-        recipient_id: string
+        id: string;
+        status: string;
+        timestamp: string;
+        recipient_id: string;
         /**
          * Only present when `status === 'failed'`. Meta's reason for the
          * failure — `code` is a stable numeric error code (e.g. 131049),
          * `title` a short label, `error_data.details` the human-readable
          * explanation. See #535.
          */
-        errors?: MetaStatusError[]
-      }>
-    }
-    field: string
-  }>
+        errors?: MetaStatusError[];
+      }>;
+    };
+    field: string;
+  }>;
 }
 
 // GET - Webhook verification
 export async function GET(request: Request) {
   try {
-    const { searchParams } = new URL(request.url)
-    const mode = searchParams.get('hub.mode')
-    const challenge = searchParams.get('hub.challenge')
-    const verifyToken = searchParams.get('hub.verify_token')
+    const { searchParams } = new URL(request.url);
+    const mode = searchParams.get('hub.mode');
+    const challenge = searchParams.get('hub.challenge');
+    const verifyToken = searchParams.get('hub.verify_token');
 
     if (mode !== 'subscribe' || !challenge || !verifyToken) {
       return NextResponse.json(
         { error: 'Missing verification parameters' },
         { status: 400 }
-      )
+      );
     }
 
     // Fetch all whatsapp configs to check verify tokens
     const { data: configs, error: configError } = await supabaseAdmin()
       .from('whatsapp_config')
-      .select('id, verify_token')
+      .select('id, verify_token');
 
     if (configError || !configs) {
-      console.error('Error fetching configs for verification:', configError)
+      console.error('Error fetching configs for verification:', configError);
       return NextResponse.json(
         { error: 'Verification failed' },
         { status: 403 }
-      )
+      );
     }
 
     // Check if any config's verify_token matches. Also collect the
     // matching row so we can opportunistically upgrade its token to
     // GCM if it was still in the legacy CBC format.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    let matchedConfig: any = null
+    let matchedConfig: any = null;
     for (const config of configs) {
-      if (!config.verify_token) continue
+      if (!config.verify_token) continue;
       try {
         if (decrypt(config.verify_token) === verifyToken) {
-          matchedConfig = config
-          break
+          matchedConfig = config;
+          break;
         }
       } catch {
         // Malformed / wrong-key token row — skip it and keep checking.
@@ -195,28 +209,28 @@ export async function GET(request: Request) {
             if (error) {
               console.warn(
                 '[webhook] verify_token GCM upgrade failed:',
-                (error as { message?: string })?.message ?? error,
-              )
+                (error as { message?: string })?.message ?? error
+              );
             }
-          })
+          });
       }
       // Return challenge as plain text
       return new Response(challenge, {
         status: 200,
         headers: { 'Content-Type': 'text/plain' },
-      })
+      });
     }
 
     return NextResponse.json(
       { error: 'Verification token mismatch' },
       { status: 403 }
-    )
+    );
   } catch (error) {
-    console.error('Error in webhook GET verification:', error)
+    console.error('Error in webhook GET verification:', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
-    )
+    );
   }
 }
 
@@ -224,22 +238,22 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   // Read raw body first so we can HMAC-verify the exact bytes Meta
   // signed. request.json() would re-encode and break the signature.
-  const rawBody = await request.text()
-  const signature = request.headers.get('x-hub-signature-256')
+  const rawBody = await request.text();
+  const signature = request.headers.get('x-hub-signature-256');
 
   if (!verifyMetaWebhookSignature(rawBody, signature)) {
     // 401 (not 200) — we want Meta's delivery dashboard to show failures
     // loudly if a misconfiguration causes signatures to stop matching,
     // rather than silently eating events.
-    console.warn('[webhook] rejected request with invalid signature')
-    return NextResponse.json({ error: 'Invalid signature' }, { status: 401 })
+    console.warn('[webhook] rejected request with invalid signature');
+    return NextResponse.json({ error: 'Invalid signature' }, { status: 401 });
   }
 
-  let body: { entry?: WhatsAppWebhookEntry[] }
+  let body: { entry?: WhatsAppWebhookEntry[] };
   try {
-    body = JSON.parse(rawBody)
+    body = JSON.parse(rawBody);
   } catch {
-    return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 })
+    return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 });
   }
 
   // Process AFTER the response so we ack Meta within their ~20s timeout
@@ -258,17 +272,17 @@ export async function POST(request: Request) {
   // maxDuration).
   after(async () => {
     try {
-      await processWebhook(body)
+      await processWebhook(body);
     } catch (error) {
-      console.error('Error processing webhook:', error)
+      console.error('Error processing webhook:', error);
     }
-  })
+  });
 
-  return NextResponse.json({ status: 'received' }, { status: 200 })
+  return NextResponse.json({ status: 'received' }, { status: 200 });
 }
 
 async function processWebhook(body: { entry?: WhatsAppWebhookEntry[] }) {
-  if (!body.entry) return
+  if (!body.entry) return;
 
   for (const entry of body.entry) {
     for (const change of entry.changes) {
@@ -287,24 +301,24 @@ async function processWebhook(body: { entry?: WhatsAppWebhookEntry[] }) {
             value: change.value as unknown,
             wabaId: entry.id,
           },
-          supabaseAdmin(),
-        )
-        continue
+          supabaseAdmin()
+        );
+        continue;
       }
 
-      const value = change.value
+      const value = change.value;
 
       // Handle status updates
       if (value.statuses) {
         for (const status of value.statuses) {
-          await handleStatusUpdate(status)
+          await handleStatusUpdate(status);
         }
       }
 
       // Handle incoming messages
-      if (!value.messages || !value.contacts) continue
+      if (!value.messages || !value.contacts) continue;
 
-      const phoneNumberId = value.metadata.phone_number_id
+      const phoneNumberId = value.metadata.phone_number_id;
 
       // Find user's config by phone_number_id. `.single()` returns
       // PGRST116 for both 0 rows AND ≥2 rows — distinguish them so
@@ -314,20 +328,20 @@ async function processWebhook(body: { entry?: WhatsAppWebhookEntry[] }) {
       const { data: configRows, error: configError } = await supabaseAdmin()
         .from('whatsapp_config')
         .select('*')
-        .eq('phone_number_id', phoneNumberId)
+        .eq('phone_number_id', phoneNumberId);
 
       if (configError) {
         console.error(
           'Error fetching whatsapp_config for phone_number_id:',
           phoneNumberId,
           configError
-        )
-        continue
+        );
+        continue;
       }
 
       if (!configRows || configRows.length === 0) {
-        console.error('No config found for phone_number_id:', phoneNumberId)
-        continue
+        console.error('No config found for phone_number_id:', phoneNumberId);
+        continue;
       }
 
       if (configRows.length > 1) {
@@ -336,18 +350,21 @@ async function processWebhook(body: { entry?: WhatsAppWebhookEntry[] }) {
           phoneNumberId,
           '— inbound message dropped. Resolve duplicates so each number maps to a single account.',
           'Account owners:',
-          configRows.map((r: { account_id: string; user_id: string }) => `${r.account_id} (admin ${r.user_id})`)
-        )
-        continue
+          configRows.map(
+            (r: { account_id: string; user_id: string }) =>
+              `${r.account_id} (admin ${r.user_id})`
+          )
+        );
+        continue;
       }
 
-      const config = configRows[0]
+      const config = configRows[0];
 
-      const decryptedAccessToken = decrypt(config.access_token)
+      const decryptedAccessToken = decrypt(config.access_token);
 
       for (let i = 0; i < value.messages.length; i++) {
-        const message = value.messages[i]
-        const contact = value.contacts[i] || value.contacts[0]
+        const message = value.messages[i];
+        const contact = value.contacts[i] || value.contacts[0];
 
         await processMessage(
           message,
@@ -364,7 +381,7 @@ async function processWebhook(body: { entry?: WhatsAppWebhookEntry[] }) {
           // read before migration 039 lands would have it undefined,
           // and losing attachments is the failure mode worth avoiding.
           config.mirror_inbound_media !== false
-        )
+        );
       }
     }
   }
@@ -385,11 +402,11 @@ const RECIPIENT_STATUS_LADDER = [
   'delivered',
   'read',
   'replied',
-] as const
+] as const;
 
 function ladderLevel(s: string): number {
-  const idx = (RECIPIENT_STATUS_LADDER as readonly string[]).indexOf(s)
-  return idx < 0 ? -1 : idx
+  const idx = (RECIPIENT_STATUS_LADDER as readonly string[]).indexOf(s);
+  return idx < 0 ? -1 : idx;
 }
 
 /**
@@ -400,24 +417,24 @@ function ladderLevel(s: string): number {
  */
 function isValidStatusTransition(current: string, incoming: string): boolean {
   if (incoming === 'failed') {
-    return current === 'pending' || current === 'sent'
+    return current === 'pending' || current === 'sent';
   }
   if (current === 'failed') {
-    return false // failed is terminal
+    return false; // failed is terminal
   }
-  const ci = ladderLevel(current)
-  const ii = ladderLevel(incoming)
-  if (ii < 0) return false // unknown incoming status
-  if (ci < 0) return true // unknown current — accept anything on the ladder
-  return ii > ci
+  const ci = ladderLevel(current);
+  const ii = ladderLevel(incoming);
+  if (ii < 0) return false; // unknown incoming status
+  if (ci < 0) return true; // unknown current — accept anything on the ladder
+  return ii > ci;
 }
 
 async function handleStatusUpdate(status: {
-  id: string
-  status: string
-  timestamp: string
-  recipient_id: string
-  errors?: MetaStatusError[]
+  id: string;
+  status: string;
+  timestamp: string;
+  recipient_id: string;
+  errors?: MetaStatusError[];
 }) {
   // Meta's reason for a failed send (#535). Only read on `failed`; a
   // later non-failed status for the same wamid leaves the error
@@ -429,13 +446,13 @@ async function handleStatusUpdate(status: {
           title: status.errors[0].title,
           details: status.errors[0].error_data?.details ?? null,
         }
-      : null
+      : null;
 
   if (failure) {
     console.warn(
       `WhatsApp message ${status.id} failed: [${failure.code}] ${failure.title}` +
         (failure.details ? ` — ${failure.details}` : '')
-    )
+    );
   }
 
   // 1) Mirror onto messages (legacy behavior) — Meta's status values
@@ -443,19 +460,19 @@ async function handleStatusUpdate(status: {
   //    `.select()`: message_id is NOT unique (migration 009 — Meta ids
   //    repeat across numbers), so this updates 0..N rows and must not
   //    assume a single row.
-  const messageUpdate: Record<string, unknown> = { status: status.status }
+  const messageUpdate: Record<string, unknown> = { status: status.status };
   if (failure) {
-    messageUpdate.error_code = failure.code
-    messageUpdate.error_title = failure.title
-    messageUpdate.error_details = failure.details
+    messageUpdate.error_code = failure.code;
+    messageUpdate.error_title = failure.title;
+    messageUpdate.error_details = failure.details;
   }
   const { error: msgErr } = await supabaseAdmin()
     .from('messages')
     .update(messageUpdate)
-    .eq('message_id', status.id)
+    .eq('message_id', status.id);
 
   if (msgErr) {
-    console.error('Error updating message status:', msgErr)
+    console.error('Error updating message status:', msgErr);
   }
 
   // Webhook fan-out for this status change happens at the END of this
@@ -466,42 +483,43 @@ async function handleStatusUpdate(status: {
   //    (added in migration 003). The aggregate trigger on
   //    broadcast_recipients re-derives the parent broadcast's
   //    sent/delivered/read/failed counts automatically.
-  const tsIso = new Date(parseInt(status.timestamp) * 1000).toISOString()
+  const tsIso = new Date(parseInt(status.timestamp) * 1000).toISOString();
 
   const { data: recipient, error: recFetchErr } = await supabaseAdmin()
     .from('broadcast_recipients')
     .select('id, status')
     .eq('whatsapp_message_id', status.id)
-    .maybeSingle()
+    .maybeSingle();
 
   if (recFetchErr) {
-    console.error('Error fetching broadcast recipient:', recFetchErr)
+    console.error('Error fetching broadcast recipient:', recFetchErr);
   } else if (
     recipient &&
     // Guard transitions — forward-only on the success ladder, and
     // `failed` only from pre-delivered states.
     isValidStatusTransition(recipient.status, status.status)
   ) {
-    const update: Record<string, unknown> = { status: status.status }
-    if (status.status === 'sent' && !('sent_at' in update)) update.sent_at = tsIso
-    if (status.status === 'delivered') update.delivered_at = tsIso
-    if (status.status === 'read') update.read_at = tsIso
+    const update: Record<string, unknown> = { status: status.status };
+    if (status.status === 'sent' && !('sent_at' in update))
+      update.sent_at = tsIso;
+    if (status.status === 'delivered') update.delivered_at = tsIso;
+    if (status.status === 'read') update.read_at = tsIso;
     // broadcast_recipients already has a free-text error_message column
     // (migration 001), so the reason is folded into it rather than
     // adding three more columns there.
     if (failure) {
       update.error_message =
         `[${failure.code}] ${failure.title}` +
-        (failure.details ? `: ${failure.details}` : '')
+        (failure.details ? `: ${failure.details}` : '');
     }
 
     const { error: recUpdateErr } = await supabaseAdmin()
       .from('broadcast_recipients')
       .update(update)
-      .eq('id', recipient.id)
+      .eq('id', recipient.id);
 
     if (recUpdateErr) {
-      console.error('Error updating broadcast recipient status:', recUpdateErr)
+      console.error('Error updating broadcast recipient status:', recUpdateErr);
     }
   }
 
@@ -514,11 +532,11 @@ async function handleStatusUpdate(status: {
     .select('conversation_id, conversations(account_id)')
     .eq('message_id', status.id)
     .limit(1)
-    .maybeSingle()
+    .maybeSingle();
 
   if (msgRow) {
-    const conv = msgRow.conversations as { account_id: string } | null
-    const accountId = conv?.account_id
+    const conv = msgRow.conversations as { account_id: string } | null;
+    const accountId = conv?.account_id;
     if (accountId) {
       await dispatchWebhookEvent(
         supabaseAdmin(),
@@ -529,7 +547,7 @@ async function handleStatusUpdate(status: {
           conversation_id: msgRow.conversation_id,
           status: status.status,
         }
-      )
+      );
     }
   }
 }
@@ -556,8 +574,8 @@ async function flagBroadcastReplyIfAny(
         contactId,
         conversationId,
         markReplied: true,
-      })
-      return
+      });
+      return;
     }
 
     // Fallback when conversationId is not provided
@@ -568,21 +586,21 @@ async function flagBroadcastReplyIfAny(
       .eq('broadcasts.account_id', accountId)
       .in('status', ['sent', 'delivered', 'read'])
       .order('created_at', { ascending: false })
-      .limit(1)
+      .limit(1);
 
-    if (error || !recs || recs.length === 0) return
+    if (error || !recs || recs.length === 0) return;
 
-    const row = recs[0]
+    const row = recs[0];
     const { error: updErr } = await supabaseAdmin()
       .from('broadcast_recipients')
       .update({ status: 'replied', replied_at: new Date().toISOString() })
-      .eq('id', row.id)
+      .eq('id', row.id);
 
     if (updErr) {
-      console.error('Error marking broadcast recipient replied:', updErr)
+      console.error('Error marking broadcast recipient replied:', updErr);
     }
   } catch (err) {
-    console.error('flagBroadcastReplyIfAny failed:', err)
+    console.error('flagBroadcastReplyIfAny failed:', err);
   }
 }
 
@@ -600,12 +618,12 @@ async function lookupInternalIdByMetaId(
     .select('id')
     .eq('message_id', metaId)
     .eq('conversation_id', conversationId)
-    .maybeSingle()
+    .maybeSingle();
   if (error) {
-    console.error('[webhook] lookupInternalIdByMetaId failed:', error.message)
-    return null
+    console.error('[webhook] lookupInternalIdByMetaId failed:', error.message);
+    return null;
   }
-  return data?.id ?? null
+  return data?.id ?? null;
 }
 
 /**
@@ -621,19 +639,19 @@ async function handleReaction(
   conversationId: string,
   contactId: string
 ) {
-  const reaction = message.reaction
-  if (!reaction?.message_id) return
+  const reaction = message.reaction;
+  if (!reaction?.message_id) return;
 
   const targetInternalId = await lookupInternalIdByMetaId(
     reaction.message_id,
     conversationId
-  )
+  );
   if (!targetInternalId) {
     console.warn(
       '[webhook] reaction target message not found; skipping',
       reaction.message_id
-    )
-    return
+    );
+    return;
   }
 
   // Empty emoji = removal (per Meta's Cloud API spec).
@@ -643,11 +661,11 @@ async function handleReaction(
       .delete()
       .eq('message_id', targetInternalId)
       .eq('actor_type', 'customer')
-      .eq('actor_id', contactId)
+      .eq('actor_id', contactId);
     if (delError) {
-      console.error('[webhook] reaction delete failed:', delError.message)
+      console.error('[webhook] reaction delete failed:', delError.message);
     }
-    return
+    return;
   }
 
   const { error: upsertError } = await supabaseAdmin()
@@ -661,9 +679,9 @@ async function handleReaction(
         emoji: reaction.emoji,
       },
       { onConflict: 'message_id,actor_type,actor_id' }
-    )
+    );
   if (upsertError) {
-    console.error('[webhook] reaction upsert failed:', upsertError.message)
+    console.error('[webhook] reaction upsert failed:', upsertError.message);
   }
 }
 
@@ -685,7 +703,7 @@ async function processMessage(
 ) {
   // Phone number OR business-scoped user ID — Meta sends only the
   // latter for a sender who has adopted a WhatsApp username (#519).
-  const identity = resolveInboundIdentity(message, contact)
+  const identity = resolveInboundIdentity(message, contact);
   if (!hasUsableIdentity(identity)) {
     // Neither key present. Creating a row anyway would mean an
     // unreachable contact that can never be matched again, so drop the
@@ -693,8 +711,8 @@ async function processMessage(
     console.error(
       '[webhook] inbound message carries neither a phone number nor a BSUID; skipping:',
       message.id
-    )
-    return
+    );
+    return;
   }
 
   // Find or create contact
@@ -702,47 +720,48 @@ async function processMessage(
     accountId,
     configOwnerUserId,
     identity
-  )
-  if (!contactOutcome) return
-  const contactRecord = contactOutcome.contact
+  );
+  if (!contactOutcome) return;
+  const contactRecord = contactOutcome.contact;
 
   // Find or create conversation
   const convResult = await findOrCreateConversation(
     accountId,
     configOwnerUserId,
     contactRecord.id
-  )
-  if (!convResult) return
-  const conversation = convResult.conversation
+  );
+  if (!convResult) return;
+  const conversation = convResult.conversation;
 
   // Emit conversation.created as soon as the thread is opened — BEFORE
   // the reaction short-circuit below — so a conversation first opened by
   // a reaction still fires the event, and a subscriber always sees the
   // thread open before its first message.received.
   if (convResult.created) {
-    await dispatchWebhookEvent(supabaseAdmin(), accountId, 'conversation.created', {
-      conversation_id: conversation.id,
-      contact_id: contactRecord.id,
-    })
+    await dispatchWebhookEvent(
+      supabaseAdmin(),
+      accountId,
+      'conversation.created',
+      {
+        conversation_id: conversation.id,
+        contact_id: contactRecord.id,
+      }
+    );
   }
 
   // Reactions short-circuit here — they aren't messages. We never insert
   // into `messages`, never bump unread_count, never update last_message_text.
   // Done before parseMessageContent so the media-URL fetch is skipped.
   if (message.type === 'reaction') {
-    await handleReaction(message, conversation.id, contactRecord.id)
-    return
+    await handleReaction(message, conversation.id, contactRecord.id);
+    return;
   }
 
   // If this contact was a recent broadcast recipient, flag the reply
   // so the broadcast's `replied_count` advances and backfill the outbound
   // broadcast template message into `messages` so swipe-reply quote resolution,
   // the inbox UI, and AI auto-reply have the full broadcast template context.
-  await flagBroadcastReplyIfAny(
-    accountId,
-    contactRecord.id,
-    conversation.id
-  )
+  await flagBroadcastReplyIfAny(accountId, contactRecord.id, conversation.id);
 
   // Parse message content based on type
   const { contentText, mediaUrl, mediaType, interactiveReplyId } =
@@ -750,21 +769,21 @@ async function processMessage(
       message,
       accessToken,
       mirrorMedia ? { accountId } : null
-    )
+    );
 
   // Resolve swipe-reply context if present. A missing parent is fine —
   // we just store NULL and the UI renders the message without a quote.
-  let replyToInternalId: string | null = null
+  let replyToInternalId: string | null = null;
   if (message.context?.id) {
     replyToInternalId = await lookupInternalIdByMetaId(
       message.context.id,
       conversation.id
-    )
+    );
     if (!replyToInternalId) {
       console.warn(
         '[webhook] reply context parent not found:',
         message.context.id
-      )
+      );
     }
   }
 
@@ -780,16 +799,22 @@ async function processMessage(
   // Map incoming WhatsApp types that aren't in that list to the closest
   // allowed value so the INSERT doesn't fail with a constraint error.
   const ALLOWED_CONTENT_TYPES = new Set([
-    'text', 'image', 'document', 'audio', 'video',
-    'location', 'template', 'interactive',
-  ])
+    'text',
+    'image',
+    'document',
+    'audio',
+    'video',
+    'location',
+    'template',
+    'interactive',
+  ]);
   const contentType = ALLOWED_CONTENT_TYPES.has(message.type)
     ? message.type
     : message.type === 'sticker'
-      ? 'image'         // stickers are images
+      ? 'image' // stickers are images
       : message.type === 'button'
         ? 'interactive' // template quick-reply tap (issue #478)
-        : 'text'        // reaction, unknown → text fallback
+        : 'text'; // reaction, unknown → text fallback
 
   // Determine whether this is the contact's very first inbound message
   // BEFORE we insert, so the count is accurate. Covers the case where
@@ -799,8 +824,8 @@ async function processMessage(
     .from('messages')
     .select('id', { count: 'exact', head: true })
     .eq('conversation_id', conversation.id)
-    .eq('sender_type', 'customer')
-  const isFirstInboundMessage = (priorCustomerMsgCount ?? 0) === 0
+    .eq('sender_type', 'customer');
+  const isFirstInboundMessage = (priorCustomerMsgCount ?? 0) === 0;
 
   // Idempotent insert. Meta retries webhook deliveries (a slow ack, a
   // transient 5xx), and each retry replays the exact same message.id. The
@@ -835,11 +860,11 @@ async function processMessage(
       },
       { onConflict: 'conversation_id,message_id', ignoreDuplicates: true }
     )
-    .select('id')
+    .select('id');
 
   if (msgError) {
-    console.error('Error inserting message:', msgError)
-    return
+    console.error('Error inserting message:', msgError);
+    return;
   }
 
   // Replayed delivery: the message already exists, so acknowledge it as a
@@ -850,8 +875,8 @@ async function processMessage(
     console.info(
       '[webhook] duplicate inbound message ignored (idempotent replay):',
       message.id
-    )
-    return
+    );
+    return;
   }
 
   // Update conversation. The unread bump is done DB-side (migration 037's
@@ -867,10 +892,10 @@ async function processMessage(
       p_conversation_id: conversation.id,
       p_last_message_text: contentText || `[${message.type}]`,
     }
-  )
+  );
 
   if (convError) {
-    console.error('Error updating conversation via RPC:', convError)
+    console.error('Error updating conversation via RPC:', convError);
     try {
       await supabaseAdmin()
         .from('conversations')
@@ -879,9 +904,9 @@ async function processMessage(
           last_message_at: new Date().toISOString(),
           updated_at: new Date().toISOString(),
         })
-        .eq('id', conversation.id)
+        .eq('id', conversation.id);
     } catch (fallbackErr) {
-      console.error('Direct conversation update error:', fallbackErr)
+      console.error('Direct conversation update error:', fallbackErr);
     }
   }
 
@@ -889,12 +914,12 @@ async function processMessage(
   // separate conditional statement rather than a `status` field on the
   // update above so the write can be gated on the row's CURRENT status in
   // SQL — see the helper for why that matters.
-  await reopenClosedConversation(supabaseAdmin(), conversation)
+  await reopenClosedConversation(supabaseAdmin(), conversation);
 
   // If this contact was a recent broadcast recipient, flag the reply
   // so the broadcast's `replied_count` advances (via the aggregate
   // trigger installed in migration 003).
-  await flagBroadcastReplyIfAny(accountId, contactRecord.id, conversation.id)
+  await flagBroadcastReplyIfAny(accountId, contactRecord.id, conversation.id);
 
   // ============================================================
   // Inbound Message Orchestration
@@ -903,77 +928,96 @@ async function processMessage(
   // 3. Automations dispatch (Tags, updates, notifications do not disable AI)
   // 4. AI dispatch (Evaluates text and unhandled interactive events)
   // ============================================================
-  const inboundText = contentText ?? message.text?.body ?? ''
-  const isOptOut = isOptOutMessage(inboundText)
+  const inboundText = contentText ?? message.text?.body ?? '';
+  const isOptOut = isOptOutMessage(inboundText);
 
   if (isOptOut) {
     logDecision('AI_COMPLIANCE_BLOCKED', {
       conversationId: conversation.id,
       accountId,
       reason: 'opt_out',
-    })
-    await supabaseAdmin()
+    });
+    const optOutDb = supabaseAdmin();
+    await markContactOptedOut(optOutDb, {
+      accountId,
+      contactId: contactRecord.id,
+    });
+    await cancelPendingExecutionsForContact(optOutDb, {
+      accountId,
+      contactId: contactRecord.id,
+    });
+    await optOutDb
       .from('conversations')
       .update({
         ai_autoreply_disabled: true,
         ai_handoff_summary: 'Contact opted out (compliance keyword).',
       })
-      .eq('id', conversation.id)
+      .eq('id', conversation.id);
+  } else {
+    // Any reply means the lead is engaged. Stop tag-driven nurture
+    // sequences so the next scheduled template doesn't fire over a live
+    // conversation; unrelated automations keep their own semantics.
+    await cancelPendingExecutionsForContact(supabaseAdmin(), {
+      accountId,
+      contactId: contactRecord.id,
+      onlyTriggerTypes: ['tag_added'],
+    });
   }
 
-  let flowConsumed = false
+  let flowConsumed = false;
   if (!isOptOut) {
     const flowResult = await dispatchInboundToFlows({
       accountId,
       userId: configOwnerUserId,
       contactId: contactRecord.id,
       conversationId: conversation.id,
-      message:
-        interactiveReplyId
-          ? {
-              kind: 'interactive_reply',
-              reply_id: interactiveReplyId,
-              reply_title: contentText ?? '',
-              meta_message_id: message.id,
-            }
-          : {
-              kind: 'text',
-              text: inboundText,
-              meta_message_id: message.id,
-            },
+      message: interactiveReplyId
+        ? {
+            kind: 'interactive_reply',
+            reply_id: interactiveReplyId,
+            reply_title: contentText ?? '',
+            meta_message_id: message.id,
+          }
+        : {
+            kind: 'text',
+            text: inboundText,
+            meta_message_id: message.id,
+          },
       isFirstInboundMessage,
-    })
-    flowConsumed = flowResult.consumed
+    });
+    flowConsumed = flowResult.consumed;
     if (flowConsumed) {
       logDecision('FLOW_CONSUMED', {
         conversationId: conversation.id,
         accountId,
         flowRunId: flowResult.flow_run_id,
         outcome: flowResult.outcome,
-      })
+      });
     }
   }
 
   // Automations dispatch.
   // Active automations do NOT globally disable AI.
   // We record whether an automation sent an outbound customer message.
-  let automationRepliedToCustomer = false
+  let automationRepliedToCustomer = false;
   const automationTriggers: (
     | 'new_contact_created'
     | 'first_inbound_message'
     | 'new_message_received'
     | 'keyword_match'
     | 'interactive_reply'
-  )[] = []
+  )[] = [];
 
   if (!flowConsumed && !isOptOut) {
-    automationTriggers.push('new_message_received', 'keyword_match')
+    automationTriggers.push('new_message_received', 'keyword_match');
     if (interactiveReplyId) {
-      automationTriggers.push('interactive_reply')
+      automationTriggers.push('interactive_reply');
     }
   }
-  if (contactOutcome.wasCreated) automationTriggers.unshift('new_contact_created')
-  if (isFirstInboundMessage) automationTriggers.unshift('first_inbound_message')
+  if (contactOutcome.wasCreated)
+    automationTriggers.unshift('new_contact_created');
+  if (isFirstInboundMessage)
+    automationTriggers.unshift('first_inbound_message');
 
   for (const triggerType of automationTriggers) {
     const autoResult = await runAutomationsForTrigger({
@@ -986,12 +1030,12 @@ async function processMessage(
         interactive_reply_id: interactiveReplyId ?? undefined,
       },
     }).catch((err) => {
-      console.error('[automations] dispatch failed:', err)
-      return null
-    })
+      console.error('[automations] dispatch failed:', err);
+      return null;
+    });
 
     if (autoResult?.sentCustomerMessage) {
-      automationRepliedToCustomer = true
+      automationRepliedToCustomer = true;
     }
   }
 
@@ -1006,7 +1050,7 @@ async function processMessage(
         conversationId: conversation.id,
         accountId,
         reason: 'automation_replied',
-      })
+      });
     } else if (inboundText.trim() || interactiveReplyId) {
       await dispatchInboundToAiReply({
         accountId,
@@ -1016,7 +1060,7 @@ async function processMessage(
         inboundMessageId: message.id,
         interactiveReplyId: interactiveReplyId ?? undefined,
         interactiveLabel: contentText ?? undefined,
-      })
+      });
     }
   }
 
@@ -1033,7 +1077,7 @@ async function processMessage(
     whatsapp_message_id: message.id,
     content_type: contentType,
     text: contentText,
-  })
+  });
 
   // Background Web Push for PWA mobile/desktop (delivers even when tab is closed)
   await dispatchPushNotificationForInboundMessage(supabaseAdmin(), {
@@ -1051,8 +1095,8 @@ async function processMessage(
         : 'New message received'),
     assignedAgentId: conversation.assigned_agent_id,
   }).catch((err) => {
-    console.error('[web-push] Failed to dispatch push:', err)
-  })
+    console.error('[web-push] Failed to dispatch push:', err);
+  });
 }
 
 async function parseMessageContent(
@@ -1062,9 +1106,9 @@ async function parseMessageContent(
   // entirely, which is what the account-level toggle does.
   mirror: { accountId: string } | null
 ): Promise<{
-  contentText: string | null
-  mediaUrl: string | null
-  mediaType: string | null
+  contentText: string | null;
+  mediaUrl: string | null;
+  mediaType: string | null;
   /**
    * For interactive button / list replies: the stable id of the tapped
    * option (whatever we put on the button when sending). Used by the
@@ -1072,7 +1116,7 @@ async function parseMessageContent(
    * `messages.interactive_reply_id` so the inbox bubble can render the
    * tap with the right affordance. Null for everything else.
    */
-  interactiveReplyId: string | null
+  interactiveReplyId: string | null;
 }> {
   // getMediaUrl signature is (mediaId, accessToken) — earlier code had
   // the args swapped, so every verification hit an invalid Meta URL and
@@ -1096,7 +1140,7 @@ async function parseMessageContent(
     fileName?: string | null
   ): Promise<string | null> => {
     try {
-      const info = await getMediaUrl({ mediaId, accessToken })
+      const info = await getMediaUrl({ mediaId, accessToken });
 
       if (mirror) {
         const mirrored = await mirrorInboundMedia({
@@ -1109,19 +1153,19 @@ async function parseMessageContent(
           fileSize: info.fileSize,
           fileName,
           messageTimestamp: message.timestamp,
-        })
-        if (mirrored) return mirrored
+        });
+        if (mirrored) return mirrored;
       }
 
-      return `/api/whatsapp/media/${mediaId}`
+      return `/api/whatsapp/media/${mediaId}`;
     } catch (error) {
       console.error(
         `Failed to verify media ${mediaId} with Meta:`,
         error instanceof Error ? error.message : error
-      )
-      return null
+      );
+      return null;
     }
-  }
+  };
 
   // Default shape — each case overrides only the fields it cares about.
   // Keeps the new `interactiveReplyId` field DRY across every return site.
@@ -1130,11 +1174,11 @@ async function parseMessageContent(
     mediaUrl: null,
     mediaType: null,
     interactiveReplyId: null,
-  }
+  };
 
   switch (message.type) {
     case 'text':
-      return { ...empty, contentText: message.text?.body || null }
+      return { ...empty, contentText: message.text?.body || null };
 
     case 'image':
       if (message.image?.id) {
@@ -1143,9 +1187,9 @@ async function parseMessageContent(
           contentText: message.image.caption || null,
           mediaUrl: await verifyAndBuildUrl(message.image.id),
           mediaType: message.image.mime_type,
-        }
+        };
       }
-      return empty
+      return empty;
 
     case 'video':
       if (message.video?.id) {
@@ -1154,9 +1198,9 @@ async function parseMessageContent(
           contentText: message.video.caption || null,
           mediaUrl: await verifyAndBuildUrl(message.video.id),
           mediaType: message.video.mime_type,
-        }
+        };
       }
-      return empty
+      return empty;
 
     case 'document':
       if (message.document?.id) {
@@ -1172,9 +1216,9 @@ async function parseMessageContent(
             message.document.filename
           ),
           mediaType: message.document.mime_type,
-        }
+        };
       }
-      return empty
+      return empty;
 
     case 'audio':
       if (message.audio?.id) {
@@ -1182,9 +1226,9 @@ async function parseMessageContent(
           ...empty,
           mediaUrl: await verifyAndBuildUrl(message.audio.id),
           mediaType: message.audio.mime_type,
-        }
+        };
       }
-      return empty
+      return empty;
 
     case 'sticker':
       // Stickers are images under the hood. Treat them as such so the
@@ -1195,22 +1239,26 @@ async function parseMessageContent(
           ...empty,
           mediaUrl: await verifyAndBuildUrl(message.sticker.id),
           mediaType: message.sticker.mime_type,
-        }
+        };
       }
-      return empty
+      return empty;
 
     case 'location':
       if (message.location) {
-        const loc = message.location
-        const locationText = [loc.name, loc.address, `${loc.latitude},${loc.longitude}`]
+        const loc = message.location;
+        const locationText = [
+          loc.name,
+          loc.address,
+          `${loc.latitude},${loc.longitude}`,
+        ]
           .filter(Boolean)
-          .join(' - ')
-        return { ...empty, contentText: locationText }
+          .join(' - ');
+        return { ...empty, contentText: locationText };
       }
-      return empty
+      return empty;
 
     case 'reaction':
-      return { ...empty, contentText: message.reaction?.emoji || null }
+      return { ...empty, contentText: message.reaction?.emoji || null };
 
     case 'interactive': {
       // The customer tapped a reply button or a list row on a message
@@ -1220,15 +1268,15 @@ async function parseMessageContent(
       // renders the tap legibly ("Existing customer"), and stash the
       // stable id separately so the Flows engine can route on it.
       const reply =
-        message.interactive?.button_reply ?? message.interactive?.list_reply
+        message.interactive?.button_reply ?? message.interactive?.list_reply;
       if (reply?.id) {
         return {
           ...empty,
           contentText: reply.title || reply.id,
           interactiveReplyId: reply.id,
-        }
+        };
       }
-      return { ...empty, contentText: '[Interactive reply]' }
+      return { ...empty, contentText: '[Interactive reply]' };
     }
 
     case 'button': {
@@ -1244,31 +1292,31 @@ async function parseMessageContent(
       // `button_reply.id`); `text` is the visible label. Prefer the
       // payload for routing and the label for display, each falling
       // back to the other since a template may carry only one.
-      const payload = message.button?.payload || null
-      const label = message.button?.text || null
+      const payload = message.button?.payload || null;
+      const label = message.button?.text || null;
       return {
         ...empty,
         contentText: label || payload,
         interactiveReplyId: payload || label,
-      }
+      };
     }
 
     default:
       return {
         ...empty,
         contentText: `[Unsupported message type: ${message.type}]`,
-      }
+      };
   }
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-type ContactRow = any
+type ContactRow = any;
 
 interface ContactOutcome {
-  contact: ContactRow
+  contact: ContactRow;
   /** True when this call created the row; drives new_contact_created
    *  automation dispatch in processMessage. */
-  wasCreated: boolean
+  wasCreated: boolean;
 }
 
 /**
@@ -1285,13 +1333,13 @@ async function findContactByWaUserId(
     .select('*')
     .eq('account_id', accountId)
     .eq('wa_user_id', waUserId)
-    .maybeSingle()
+    .maybeSingle();
 
   if (error) {
-    console.error('[webhook] BSUID contact lookup failed:', error.message)
-    return null
+    console.error('[webhook] BSUID contact lookup failed:', error.message);
+    return null;
   }
-  return data ?? null
+  return data ?? null;
 }
 
 /**
@@ -1311,36 +1359,38 @@ function contactIdentityPatch(
   existing: ContactRow,
   identity: WaIdentity
 ): Record<string, unknown> | null {
-  const patch: Record<string, unknown> = {}
+  const patch: Record<string, unknown> = {};
 
-  // Only ever from a label Meta actually supplied. `identityDisplayName`
-  // falls back to the phone number / BSUID, which is the right choice
-  // for a brand-new row but would clobber an agent's hand-edited name
-  // on every inbound message from a contact with no WhatsApp profile
-  // name.
-  const name = identity.name || identity.waUsername
-  if (name && name !== existing.name) patch.name = name
+  // Only ever fills a blank (or a phone-number fallback). The name from
+  // the lead sheet — and a hand-edited CRM name — outranks Meta's
+  // profile label: an imported lead must not be renamed to their
+  // WhatsApp display name ("Spreading The Light", "monika88678") the
+  // first time they reply, which is what used to happen.
+  const name = identity.name || identity.waUsername;
+  const currentName = (existing.name ?? '').trim();
+  const currentIsFallback = !currentName || /^\+?\d+$/.test(currentName);
+  if (name && currentIsFallback) patch.name = name;
 
   if (identity.waUserId && identity.waUserId !== existing.wa_user_id) {
-    patch.wa_user_id = identity.waUserId
+    patch.wa_user_id = identity.waUserId;
   }
   if (
     identity.waParentUserId &&
     identity.waParentUserId !== existing.wa_parent_user_id
   ) {
-    patch.wa_parent_user_id = identity.waParentUserId
+    patch.wa_parent_user_id = identity.waParentUserId;
   }
   if (identity.waUsername && identity.waUsername !== existing.wa_username) {
-    patch.wa_username = identity.waUsername
+    patch.wa_username = identity.waUsername;
   }
   // Only ever fills a blank. An existing number is left alone — the
   // send path's variant retry already owns correcting it, and Meta's
   // formatting differences are not a reason to rewrite it.
   if (identity.phone && !normalizePhone(existing.phone ?? '')) {
-    patch.phone = identity.phone
+    patch.phone = identity.phone;
   }
 
-  return Object.keys(patch).length > 0 ? patch : null
+  return Object.keys(patch).length > 0 ? patch : null;
 }
 
 async function findOrCreateContact(
@@ -1353,7 +1403,7 @@ async function findOrCreateContact(
   // — so it's the key that survives a customer adopting a username.
   let existingContact: ContactRow | null = identity.waUserId
     ? await findContactByWaUserId(accountId, identity.waUserId)
-    : null
+    : null;
 
   // Fall back to the phone. The shared helper pre-filters in SQL by the
   // last-8-digit suffix (so we don't pull every contact on every
@@ -1365,19 +1415,19 @@ async function findOrCreateContact(
     existingContact = await findExistingContact(
       supabaseAdmin(),
       accountId,
-      identity.phone,
-    )
+      identity.phone
+    );
   }
 
   if (existingContact) {
-    const patch = contactIdentityPatch(existingContact, identity)
+    const patch = contactIdentityPatch(existingContact, identity);
     if (patch) {
       const { data: updated, error: updateError } = await supabaseAdmin()
         .from('contacts')
         .update({ ...patch, updated_at: new Date().toISOString() })
         .eq('id', existingContact.id)
         .select()
-        .maybeSingle()
+        .maybeSingle();
 
       if (updateError) {
         // A BSUID backfill can lose a race with a concurrent delivery
@@ -1386,12 +1436,12 @@ async function findOrCreateContact(
         console.error(
           '[webhook] contact identity backfill failed:',
           updateError.message
-        )
+        );
       } else if (updated) {
-        existingContact = updated
+        existingContact = updated;
       }
     }
-    return { contact: existingContact, wasCreated: false }
+    return { contact: existingContact, wasCreated: false };
   }
 
   // Create new contact. account_id is the tenancy column;
@@ -1415,7 +1465,7 @@ async function findOrCreateContact(
       wa_username: identity.waUsername,
     })
     .select()
-    .single()
+    .single();
 
   if (createError) {
     // Lost a race: a concurrent inbound delivery (or another path)
@@ -1425,28 +1475,28 @@ async function findOrCreateContact(
     if (isUniqueViolation(createError)) {
       const raced = identity.waUserId
         ? await findContactByWaUserId(accountId, identity.waUserId)
-        : null
-      if (raced) return { contact: raced, wasCreated: false }
+        : null;
+      if (raced) return { contact: raced, wasCreated: false };
       if (identity.phone) {
         const racedByPhone = await findExistingContact(
           supabaseAdmin(),
           accountId,
           identity.phone
-        )
-        if (racedByPhone) return { contact: racedByPhone, wasCreated: false }
+        );
+        if (racedByPhone) return { contact: racedByPhone, wasCreated: false };
       }
     }
-    console.error('Error creating contact:', createError)
-    return null
+    console.error('Error creating contact:', createError);
+    return null;
   }
 
-  return { contact: newContact, wasCreated: true }
+  return { contact: newContact, wasCreated: true };
 }
 
 async function findOrCreateConversation(
   accountId: string,
   configOwnerUserId: string,
-  contactId: string,
+  contactId: string
 ) {
   // Look for an existing conversation in this account, oldest-first.
   //
@@ -1467,15 +1517,15 @@ async function findOrCreateConversation(
     .eq('account_id', accountId)
     .eq('contact_id', contactId)
     .order('created_at', { ascending: true })
-    .limit(1)
+    .limit(1);
 
   if (findError) {
-    console.error('Error finding conversation:', findError)
-    return null
+    console.error('Error finding conversation:', findError);
+    return null;
   }
 
   if (existingRows && existingRows.length > 0) {
-    return { conversation: existingRows[0], created: false }
+    return { conversation: existingRows[0], created: false };
   }
 
   // Create new conversation. Same tenancy + audit split as
@@ -1488,7 +1538,7 @@ async function findOrCreateConversation(
       contact_id: contactId,
     })
     .select()
-    .single()
+    .single();
 
   if (createError) {
     // Lost a race: a concurrent inbound delivery created the
@@ -1502,14 +1552,14 @@ async function findOrCreateConversation(
         .eq('account_id', accountId)
         .eq('contact_id', contactId)
         .order('created_at', { ascending: true })
-        .limit(1)
+        .limit(1);
       if (raced && raced.length > 0) {
-        return { conversation: raced[0], created: false }
+        return { conversation: raced[0], created: false };
       }
     }
-    console.error('Error creating conversation:', createError)
-    return null
+    console.error('Error creating conversation:', createError);
+    return null;
   }
 
-  return { conversation: newConv, created: true }
+  return { conversation: newConv, created: true };
 }

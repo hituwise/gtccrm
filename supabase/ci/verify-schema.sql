@@ -75,6 +75,23 @@ BEGIN
       'messages.error_code/error_title/error_details are missing — migration 042 did not apply';
   END IF;
 
+  -- Google Sheets lead sources (053). Both the tables and the opt-out
+  -- column are load-bearing: without opted_out_at the stop-on-reply
+  -- guard in the automation engine silently never fires.
+  IF to_regclass('public.sheet_lead_sources') IS NULL
+     OR to_regclass('public.sheet_lead_runs') IS NULL THEN
+    RAISE EXCEPTION
+      'sheet_lead_sources / sheet_lead_runs are missing — migration 053 did not apply';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'contacts'
+      AND column_name = 'opted_out_at'
+  ) THEN
+    RAISE EXCEPTION
+      'contacts.opted_out_at is missing — migration 053 did not apply';
+  END IF;
+
   RAISE NOTICE 'schema verification passed';
 END
 $$;

@@ -6,7 +6,11 @@ import { ingestDocument, retrieveKnowledge } from '@/lib/ai/knowledge';
 import { buildTenantAiSystemPrompt } from '@/lib/ai/tenant-prompt-builder';
 import { sendTelegramMessage, sendTelegramTyping } from '@/lib/telegram/notify';
 import { engineSendText } from '@/lib/flows/meta-send';
-import { getPersistedConversationState } from '@/lib/ai/conversation-state';
+import { getPersistedConversationState, persistConversationState } from '@/lib/ai/conversation-state';
+import { executeBookAppointment } from '@/lib/ai/actions/calendar-actions';
+import { formatDemoBookingConfirmation } from '@/lib/ai/actions/action-runner';
+import { DEFAULT_PRODUCT_CONFIGS, type ProductKey, type TenantProductConfig } from '@/lib/ai/actions/types';
+import { findActiveBookingForContact } from '@/lib/calendar/booking-coordinator';
 
 interface TelegramMessage {
   message_id?: number;
@@ -111,24 +115,101 @@ export async function POST(request: Request) {
         }
 
         let replyText: string;
+        let telegramStatusSuffix = '';
         if (action === 'approve') {
-          const [{ data: contact }, state] = await Promise.all([
+          const [{ data: contact }, state, aiConfig, activeBooking] = await Promise.all([
             db
               .from('contacts')
-              .select('name')
+              .select('name, email')
               .eq('id', conv.contact_id)
               .maybeSingle(),
             getPersistedConversationState(db, conv.id).catch(() => null),
+            loadAiConfig(db, conv.account_id).catch(() => null),
+            findActiveBookingForContact(db, conv.account_id, conv.contact_id).catch(() => null),
           ]);
           const leadName = contact?.name || 'there';
-          const slot =
-            state?.preferredDateText ||
-            state?.preferredTimeText ||
-            'your requested slot';
-          const isGtc = state?.productKey === 'GTC';
-          replyText = isGtc
-            ? `Confirmed, ${leadName}! Your 1-on-1 GeniPlus Teachers Community (GTC) Discovery Call is approved for ${slot}. We will share your meeting link shortly before the session.`
-            : `Confirmed, ${leadName}! Your free 1-on-1 GeniPlus Kids Online Abacus Demo is approved for ${slot}. We will share your Zoom link shortly before the session.`;
+          const effectiveEmail = contact?.email || state?.email || null;
+          const slotText =
+            state?.parsedStartTime ||
+            (state?.preferredDateText && state?.preferredTimeText
+              ? `${state.preferredDateText} at ${state.preferredTimeText}`
+              : state?.preferredDateText || state?.preferredTimeText || null);
+          const resolvedKey = (state?.productKey || 'ABACUS_KIDS') as ProductKey;
+          const productConfigsMap = aiConfig?.productConfigs as
+            | Record<string, TenantProductConfig>
+            | undefined;
+          const productConfig =
+            productConfigsMap?.[resolvedKey] ||
+            DEFAULT_PRODUCT_CONFIGS[resolvedKey] ||
+            DEFAULT_PRODUCT_CONFIGS.ABACUS_KIDS;
+
+          let bookedIsoStart: string | null = activeBooking?.start_time ?? null;
+          let meetLink: string | null =
+            activeBooking?.meet_link || productConfig?.meetingLink || null;
+
+          if (!activeBooking && slotText) {
+            const bookRes = await executeBookAppointment({
+              db,
+              accountId: conv.account_id,
+              contactId: conv.contact_id,
+              conversationId: conv.id,
+              configOwnerUserId: senderUserId,
+              productKey: resolvedKey,
+              productConfig,
+              preferredTimeText: slotText,
+              email: effectiveEmail,
+              customerName: leadName,
+              parentName: leadName,
+            }).catch((err) => ({
+              action: 'book_appointment' as const,
+              success: false,
+              error: err instanceof Error ? err.message : 'Booking failed',
+            }));
+
+            if (bookRes.success && bookRes.startTime) {
+              bookedIsoStart = bookRes.startTime;
+              meetLink = bookRes.meetLink || productConfig?.meetingLink || meetLink;
+              await persistConversationState(db, conv.account_id, conv.contact_id, conv.id, {
+                state: 'BOOKED',
+                productKey: resolvedKey,
+                appointmentType: productConfig?.appointmentType,
+                parsedStartTime: bookRes.startTime,
+              }).catch(() => {});
+              telegramStatusSuffix = '\n📅 Google Calendar event created.';
+            } else {
+              telegramStatusSuffix = `\n⚠️ Calendar event not created (${bookRes.error || 'missing slot/email'}).`;
+            }
+          } else if (activeBooking) {
+            telegramStatusSuffix = '\n📅 Existing Google Calendar event confirmed.';
+          } else {
+            telegramStatusSuffix = '\n⚠️ No date/time slot saved on this thread to create a calendar event.';
+          }
+
+          if (bookedIsoStart) {
+            const apptName =
+              resolvedKey === 'ABACUS_KIDS'
+                ? 'Abacus demo'
+                : productConfig?.appointmentType || productConfig?.name || 'session';
+            replyText = formatDemoBookingConfirmation({
+              appointmentType: apptName,
+              isoStartTime: bookedIsoStart,
+              durationMinutes: productConfig?.durationMinutes || 30,
+              timezone: productConfig?.timezone || 'Asia/Kolkata',
+              meetLink,
+              meetingMode: productConfig?.meetingMode || 'GOOGLE_MEET',
+              parentName: leadName,
+              email: effectiveEmail,
+            });
+          } else {
+            const isGtc = resolvedKey === 'GTC';
+            const linkLine =
+              meetLink && meetLink.startsWith('http')
+                ? `\n\n🔗 Join Link: ${meetLink}`
+                : '';
+            replyText = isGtc
+              ? `Confirmed, ${leadName}! Your 1-on-1 GeniPlus Teachers Community (GTC) Discovery Call is approved for ${slotText || 'your requested slot'}.${linkLine}`
+              : `Confirmed, ${leadName}! Your free 1-on-1 GeniPlus Kids Online Abacus Demo is approved for ${slotText || 'your requested slot'}.${linkLine}`;
+          }
         } else {
           replyText =
             'Thank you for your patience! That time slot is currently unavailable. Could you please share another convenient day and time?';
@@ -150,8 +231,8 @@ export async function POST(request: Request) {
         if (chatId) {
           await sendTelegramMessage(
             action === 'approve'
-              ? `✅ Approved & notified lead on WhatsApp (conv: ${conversationId}).`
-              : `❌ Disapproved & asked lead for an alternate slot on WhatsApp (conv: ${conversationId}).`,
+              ? `✅ Approved & notified lead on WhatsApp.${telegramStatusSuffix}\n[acc:${conv.account_id}] [conv:${conversationId}]`
+              : `❌ Disapproved & asked lead for an alternate slot on WhatsApp.\n[acc:${conv.account_id}] [conv:${conversationId}]`,
             chatId
           );
         }
@@ -165,6 +246,16 @@ export async function POST(request: Request) {
 
   const msg = update?.message;
   if (!msg?.text || !msg.chat?.id) {
+    return NextResponse.json({ ok: true });
+  }
+
+  console.log('[telegram/webhook] incoming chat:', String(msg.chat.id));
+
+  if (/^\/chatid\b/i.test(msg.text.trim())) {
+    await sendTelegramMessage(
+      `Chat ID: \`${msg.chat.id}\``,
+      String(msg.chat.id)
+    );
     return NextResponse.json({ ok: true });
   }
 
@@ -235,10 +326,14 @@ export async function POST(request: Request) {
 
       if (/^\/teacher\s+/i.test(trimmedText)) {
         const payload = trimmedText.replace(/^\/teacher\s+/i, '');
-        const [rawName, rawSlots] = payload.split('|').map((s) => s.trim());
+        const parts = payload.split('|').map((s) => s.trim());
+        const rawName = parts[0];
+        const hasProgram = parts.length >= 3;
+        const rawProgram = hasProgram ? parts[1] : undefined;
+        const rawSlots = hasProgram ? parts[2] : parts[1];
         if (!rawName || !rawSlots) {
           await sendTelegramMessage(
-            'Usage: /teacher Pinal Ma\'am | 10:00 AM, 4:00 PM, 6:00 PM',
+            'Usage: /teacher Pinal Ma\'am | GOC | 10:00 AM, 4:00 PM, 6:00 PM\n(or /teacher Name | 10:00 AM, 4:00 PM)',
             String(msg.chat.id)
           );
           return NextResponse.json({ ok: true });
@@ -249,42 +344,142 @@ export async function POST(request: Request) {
           .filter(Boolean);
         const { data: existing } = await db
           .from('team_teachers')
-          .select('id, name')
+          .select('id, name, program')
           .eq('account_id', accountId)
           .ilike('name', rawName)
           .maybeSingle();
 
         if (existing?.id) {
+          const updateData: Record<string, unknown> = {
+            daily_slots: slots,
+            updated_at: new Date().toISOString(),
+          };
+          if (rawProgram) updateData.program = rawProgram.slice(0, 100);
           await db
             .from('team_teachers')
-            .update({ daily_slots: slots, updated_at: new Date().toISOString() })
+            .update(updateData)
             .eq('id', existing.id);
           await sendTelegramMessage(
-            `Updated ${existing.name} slots: ${slots.join(', ')}`,
+            `Updated ${existing.name}${rawProgram ? ` [${rawProgram}]` : ''} slots: ${slots.join(', ')}`,
             String(msg.chat.id)
           );
         } else {
+          const prog = rawProgram ? rawProgram.slice(0, 100) : 'GOC';
           await db.from('team_teachers').insert({
             account_id: accountId,
             name: rawName,
-            program: 'GOC',
+            program: prog,
             daily_slots: slots,
           });
           await sendTelegramMessage(
-            `Added teacher ${rawName} with slots: ${slots.join(', ')}`,
+            `Added teacher ${rawName} [${prog}] with slots: ${slots.join(', ')}`,
             String(msg.chat.id)
           );
         }
         return NextResponse.json({ ok: true });
       }
 
-      const knowledge = await retrieveKnowledge(
-        db,
-        accountId,
-        aiConfig,
-        msg.text,
-        5
-      );
+      if (/^\/(today|leads|bookings)$/i.test(trimmedText)) {
+        const summary = await buildTodayLeadPilotSummary(db, accountId);
+        await sendTelegramMessage(summary, String(msg.chat.id));
+        return NextResponse.json({ ok: true });
+      }
+
+      // If team asks in group to share/send the booking template & Zoom link (without swipe-replying),
+      // find the most recently updated conversation awaiting/having a booking and send it on WhatsApp.
+      if (
+        /\b(?:share|send)\b/i.test(trimmedText) &&
+        /\b(?:link|zoom|template|booking)\b/i.test(trimmedText)
+      ) {
+        const { data: recentConv } = await db
+          .from('conversations')
+          .select('id, account_id, contact_id, user_id')
+          .eq('account_id', accountId)
+          .order('last_message_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+
+        if (recentConv) {
+          const [{ data: contact }, state, activeBooking, { data: acc }] =
+            await Promise.all([
+              db
+                .from('contacts')
+                .select('name, email')
+                .eq('id', recentConv.contact_id)
+                .maybeSingle(),
+              getPersistedConversationState(db, recentConv.id).catch(() => null),
+              findActiveBookingForContact(
+                db,
+                recentConv.account_id,
+                recentConv.contact_id
+              ).catch(() => null),
+              db
+                .from('accounts')
+                .select('owner_user_id')
+                .eq('id', recentConv.account_id)
+                .maybeSingle(),
+            ]);
+
+          const resolvedKey = (state?.productKey || 'ABACUS_KIDS') as ProductKey;
+          const productConfigsMap = aiConfig?.productConfigs as
+            | Record<string, TenantProductConfig>
+            | undefined;
+          const productConfig =
+            productConfigsMap?.[resolvedKey] ||
+            DEFAULT_PRODUCT_CONFIGS[resolvedKey] ||
+            DEFAULT_PRODUCT_CONFIGS.ABACUS_KIDS;
+          const meetLink =
+            activeBooking?.meet_link || productConfig?.meetingLink || null;
+          const leadName = contact?.name || 'there';
+          const senderUserId = recentConv.user_id || acc?.owner_user_id;
+
+          if (senderUserId && meetLink) {
+            const isoStart =
+              activeBooking?.start_time || state?.parsedStartTime || null;
+            const textToSend = isoStart
+              ? formatDemoBookingConfirmation({
+                  appointmentType:
+                    resolvedKey === 'ABACUS_KIDS'
+                      ? 'Abacus demo'
+                      : productConfig?.appointmentType || 'session',
+                  isoStartTime: isoStart,
+                  durationMinutes: productConfig?.durationMinutes || 45,
+                  timezone: productConfig?.timezone || 'Asia/Kolkata',
+                  meetLink,
+                  meetingMode: productConfig?.meetingMode || 'ZOOM',
+                  parentName: leadName,
+                  email: contact?.email || state?.email || null,
+                })
+              : `Hi ${leadName} 😊 Here is your confirmed ${productConfig?.name || 'Demo'} joining link:\n\n🔗 ${meetLink}\n\nSee you there! 🎉`;
+
+            await engineSendText({
+              accountId: recentConv.account_id,
+              userId: senderUserId,
+              conversationId: recentConv.id,
+              contactId: recentConv.contact_id,
+              text: textToSend,
+              aiGenerated: false,
+            });
+            await sendTelegramMessage(
+              `✅ Sent booking confirmation & link to ${leadName} on WhatsApp.\n🔗 ${meetLink}\n[acc:${recentConv.account_id}] [conv:${recentConv.id}]`,
+              String(msg.chat.id)
+            );
+            return NextResponse.json({ ok: true });
+          }
+        }
+      }
+
+      const wantsLiveCrmData =
+        /\b(?:today|aaj|lead|leads|booking|bookings|booked|slot|timing|time|schedule|inquiry|inquiries|pucha|aayi|kitni|kitne|kaun)\b/i.test(
+          trimmedText
+        );
+
+      const [knowledge, liveSummary] = await Promise.all([
+        retrieveKnowledge(db, accountId, aiConfig, msg.text, 5),
+        wantsLiveCrmData
+          ? buildTodayLeadPilotSummary(db, accountId)
+          : Promise.resolve(''),
+      ]);
       const { systemPrompt: basePrompt } = await buildTenantAiSystemPrompt(
         db,
         accountId,
@@ -294,7 +489,10 @@ export async function POST(request: Request) {
         knowledge.length > 0
           ? `\n\n[RELEVANT KNOWLEDGE BASE EXCERPTS]:\n${knowledge.join('\n---\n')}`
           : '';
-      const telegramPrompt = `${basePrompt}${kbSection}\n\n[TELEGRAM ADMIN MODE — IMPORTANT]: You are speaking with Hitendra or his internal team on Telegram — NEVER treat them as a customer and NEVER ask them for email ID, password, kid's name, or parent name. Answer their question directly from the Knowledge Base, or if they want to propose a slot to a lead, remind them to reply directly to that lead's Telegram alert.`;
+      const liveSection = liveSummary
+        ? `\n\n[LIVE LEADPILOT DATA FOR TODAY (IST)]:\n${liveSummary}`
+        : '';
+      const telegramPrompt = `${basePrompt}${kbSection}${liveSection}\n\n[TELEGRAM ADMIN MODE — IMPORTANT]: You are speaking with Hitendra or his internal team on Telegram — NEVER treat them as a customer and NEVER ask them for email ID, password, kid's name, or parent name. Answer their question directly from the Knowledge Base and [LIVE LEADPILOT DATA FOR TODAY (IST)], or if they want to propose a slot to a lead, remind them to reply directly to that lead's Telegram alert.`;
 
       const result = await generateReply({
         config: aiConfig,
@@ -451,4 +649,115 @@ export async function POST(request: Request) {
   }
 
   return NextResponse.json({ ok: true });
+}
+
+function detectCohortTag(tagNames: string[], textHint?: string | null): string {
+  const hay = `${tagNames.join(' ')} ${textHint ?? ''}`;
+  if (/\b(?:gtc|gtcpw|gtc_nurture|teacher|masterclass)\b/i.test(hay)) return 'GTC';
+  if (/\b(?:goc|goc_nurture|abacus_kids|abacus demo|kids|2-day|ad form|erp form)\b/i.test(hay)) return 'GOC';
+  return tagNames[0] || 'General';
+}
+
+function extractTagNames(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const row of raw as Array<{ tags?: { name?: string } | Array<{ name?: string }> | null }>) {
+    const t = Array.isArray(row.tags) ? row.tags[0] : row.tags;
+    if (t?.name) out.push(t.name);
+  }
+  return out;
+}
+
+/**
+ * Builds a concise live summary of today's (IST) leads, calendar bookings,
+ * and inbound/timing inquiries for Telegram team queries (/today, /leads).
+ */
+async function buildTodayLeadPilotSummary(
+  db: ReturnType<typeof supabaseAdmin>,
+  accountId: string,
+): Promise<string> {
+  // Compute start of today in IST (UTC+5:30)
+  const istNow = new Date(Date.now() + 330 * 60_000);
+  const istDateStr = istNow.toISOString().slice(0, 10);
+  const startOfTodayUtc = new Date(`${istDateStr}T00:00:00+05:30`).toISOString();
+
+  const [{ data: newLeads }, { data: bookings }, { data: inboundMsgs }] = await Promise.all([
+    db
+      .from('contacts')
+      .select('name, phone, email, created_at, contact_tags(tags(name))')
+      .eq('account_id', accountId)
+      .gte('created_at', startOfTodayUtc)
+      .order('created_at', { ascending: false })
+      .limit(15),
+    db
+      .from('calendar_bookings')
+      .select('title, start_time, status, created_at, contacts(contact_tags(tags(name)))')
+      .eq('account_id', accountId)
+      .or(`created_at.gte.${startOfTodayUtc},start_time.gte.${startOfTodayUtc}`)
+      .order('start_time', { ascending: true })
+      .limit(15),
+    db
+      .from('messages')
+      .select('content_text, created_at, conversation_id, conversations!inner(account_id, contacts(name, phone, contact_tags(tags(name))))')
+      .eq('conversations.account_id', accountId)
+      .eq('sender_type', 'customer')
+      .gte('created_at', startOfTodayUtc)
+      .order('created_at', { ascending: false })
+      .limit(20),
+  ]);
+
+  const fmtIstTime = (iso: string) =>
+    new Intl.DateTimeFormat('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      day: '2-digit',
+      month: 'short',
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    }).format(new Date(iso));
+
+  const leadLines =
+    newLeads && newLeads.length > 0
+      ? newLeads.map((l) => {
+          const cohort = detectCohortTag(extractTagNames(l.contact_tags));
+          return `• [${cohort}] ${l.name || 'Unnamed'} (${l.phone || 'no phone'}) — ${fmtIstTime(l.created_at)}`;
+        })
+      : ['• None yet today'];
+
+  const bookingLines =
+    bookings && bookings.length > 0
+      ? bookings.map((b) => {
+          const contact = Array.isArray(b.contacts) ? b.contacts[0] : b.contacts;
+          const cohort = detectCohortTag(extractTagNames(contact?.contact_tags), b.title);
+          return `• [${cohort}] ${b.title || 'Session'} — ${fmtIstTime(b.start_time)} [${b.status}]`;
+        })
+      : ['• No bookings yet today'];
+
+  // Deduplicate inbound messages per contact to show latest inquiry
+  const seenConvs = new Set<string>();
+  const inquiryLines: string[] = [];
+  for (const m of inboundMsgs ?? []) {
+    if (seenConvs.has(m.conversation_id)) continue;
+    seenConvs.add(m.conversation_id);
+    const conv = Array.isArray(m.conversations) ? m.conversations[0] : m.conversations;
+    const contact = conv && (Array.isArray(conv.contacts) ? conv.contacts[0] : conv.contacts);
+    const cohort = detectCohortTag(extractTagNames(contact?.contact_tags), m.content_text);
+    const label = contact?.name || contact?.phone || 'Lead';
+    const snippet = (m.content_text || '').replace(/\s+/g, ' ').slice(0, 70);
+    inquiryLines.push(`• [${cohort}] ${label} (${fmtIstTime(m.created_at)}): "${snippet}"`);
+    if (inquiryLines.length >= 10) break;
+  }
+
+  return [
+    `LeadPilot Today (${istDateStr} IST) — GOC: GeniPlus Online Classes | GTC: GeniPlus Teachers Community`,
+    ``,
+    `New Leads (${newLeads?.length ?? 0}):`,
+    ...leadLines,
+    ``,
+    `Bookings (${bookings?.length ?? 0}):`,
+    ...bookingLines,
+    ``,
+    `Recent Inquiries / Timing Messages:`,
+    ...(inquiryLines.length > 0 ? inquiryLines : ['• No inbound messages yet today']),
+  ].join('\n');
 }

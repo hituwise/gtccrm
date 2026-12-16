@@ -123,7 +123,10 @@ export function formatDemoBookingConfirmation(args: {
 
   const pName = args.parentName || args.customerName;
   if (pName && !/^(?:there|customer|user)$/i.test(pName)) {
-    msg += `\n👤 Parent: ${pName}`;
+    const isKidsProgram =
+      Boolean(args.childName) ||
+      /abacus demo|kids|goc/i.test(args.appointmentType);
+    msg += `\n👤 ${isKidsProgram ? 'Parent' : 'Name'}: ${pName}`;
   }
   if (args.childName) {
     msg += `\n👦 Child: ${args.childName}`;
@@ -436,23 +439,35 @@ export async function runAiActionPipeline(
   const allHistory = messages.map((m) => m.content).join(' \n ');
   const hasDemoOrCallInHistory = /demo|trial|book|call|schedule/i.test(allHistory);
 
+  const isCannotAttendOrCancel =
+    /\b(?:cannot attend|can't attend|cant attend|won't be able to attend|not able to attend|unable to attend|cannot join|can't join|cant join|unable to join|miss the|due to (?:some )?emergency|cancel (?:the |my )?(?:class|session|webinar|demo|meeting|call))\b/i.test(
+      inboundText,
+    );
+  const hasExplicitBookingIntent =
+    /\b(?:book|schedule|reschedule|demo|trial|slot|appointment|meeting|call|1-on-1|one-on-one|another time|other time)\b/i.test(
+      inboundText,
+    );
+  const inActiveSlotSelection =
+    persistedState?.state === 'AWAITING_PREFERRED_SLOT' ||
+    persistedState?.state === 'OFFERED_CALL_OR_DEMO' ||
+    Boolean(persistedState?.offeredSlots?.length) ||
+    Boolean(persistedState?.preferredDateText) ||
+    didAssistantOfferCallOrDemo(lastAssistantMsg) ||
+    didAssistantAskForSlot(lastAssistantMsg);
+
   const isRescheduleScenario =
     Boolean(activeBooking) &&
+    !(isCannotAttendOrCancel && !hasExplicitBookingIntent) &&
     Boolean(intents.isSlotCheckOrReschedule || intents.hasOnlyTime || (intents.hasBothDateAndTime && activeBooking));
 
   const isBookingScenario =
     !isRescheduleScenario &&
+    !(isCannotAttendOrCancel && !hasExplicitBookingIntent) &&
     (intents.isReadyToBook ||
-      intents.hasBothDateAndTime ||
-      (intents.hasOnlyDate && intents.hasOnlyTime) ||
+      (intents.hasBothDateAndTime && (hasExplicitBookingIntent || inActiveSlotSelection)) ||
+      (intents.hasOnlyDate && intents.hasOnlyTime && (hasExplicitBookingIntent || inActiveSlotSelection)) ||
       ((intents.hasOnlyTime || intents.hasOnlyDate) &&
-        (persistedState?.state === 'AWAITING_PREFERRED_SLOT' ||
-         persistedState?.state === 'OFFERED_CALL_OR_DEMO' ||
-         Boolean(persistedState?.offeredSlots?.length) ||
-         Boolean(persistedState?.preferredDateText) ||
-         hasDemoOrCallInHistory ||
-         didAssistantOfferCallOrDemo(lastAssistantMsg) ||
-         didAssistantAskForSlot(lastAssistantMsg))));
+        (inActiveSlotSelection || (hasDemoOrCallInHistory && hasExplicitBookingIntent))));
 
   if (isRescheduleScenario && activeBooking && effectiveProductConfig) {
     // A. RESCHEDULING SCENARIO: Customer requested an alternative slot or reschedule
@@ -971,6 +986,15 @@ export async function runAiActionPipeline(
           childName: childName || undefined,
           email: effectiveEmail,
         });
+      } else if (check.conflictReason === 'Requested time has already passed') {
+        await persistConversationState(db, accountId, contactId, conversationId, {
+          state: 'AWAITING_PREFERRED_SLOT',
+          productKey: effectiveProductConfig.productKey || effectiveProductConfig.productServiceId,
+          appointmentType: effectiveProductConfig.appointmentType,
+        });
+        customerResponse =
+          `That time (${check.humanText || preferredTimeText}) has already passed today. ` +
+          `Could you please share an upcoming time slot (today later or tomorrow) that works for you?`;
       } else if (
         check.error ||
         check.conflictReason?.includes('permission is disabled') ||

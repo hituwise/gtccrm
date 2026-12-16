@@ -48,12 +48,20 @@ import {
   ChevronRight,
   SlidersHorizontal,
   Filter,
+  Calendar,
   X,
 } from 'lucide-react';
 import { ContactForm } from '@/components/contacts/contact-form';
 import { ContactDetailView } from '@/components/contacts/contact-detail-view';
 import { ImportModal } from '@/components/contacts/import-modal';
 import { CustomFieldsManager } from '@/components/contacts/custom-fields-manager';
+import { DateFilterControls } from '@/components/contacts/date-filter-controls';
+import {
+  type ContactDateFilter,
+  isCompleteDateFilter,
+  resolveBrowserTimeZone,
+  resolveDateBounds,
+} from '@/lib/contacts/date-filter';
 import { useCan } from '@/hooks/use-can';
 import { GatedButton } from '@/components/ui/gated-button';
 import { useTranslations } from 'next-intl';
@@ -66,6 +74,7 @@ interface ContactWithTags extends Contact {
 
 export default function ContactsPage() {
   const t = useTranslations('Contacts.page');
+  const tDate = useTranslations('DateFilter');
   const supabase = createClient();
   const canEdit = useCan('send-messages');
   const canEditSettings = useCan('edit-settings');
@@ -77,6 +86,8 @@ export default function ContactsPage() {
   const [totalCount, setTotalCount] = useState(0);
   // Tag filter — contacts shown must have ANY of these tags (OR).
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
+  // Date filter — lead added or tag added, before/after/between.
+  const [dateFilter, setDateFilter] = useState<ContactDateFilter | null>(null);
 
   // Modals
   const [formOpen, setFormOpen] = useState(false);
@@ -130,10 +141,20 @@ export default function ContactsPage() {
     const to = from + PAGE_SIZE - 1;
     const term = search.trim();
 
+    // A half-filled date filter (field picked, day not yet) must not
+    // narrow anything — only a complete one produces bounds.
+    const dateBounds = isCompleteDateFilter(dateFilter)
+      ? resolveDateBounds(dateFilter, resolveBrowserTimeZone())
+      : null;
+    const leadBounds =
+      dateBounds && dateFilter?.field === 'lead_added' ? dateBounds : null;
+    const tagBounds =
+      dateBounds && dateFilter?.field === 'tag_added' ? dateBounds : null;
+
     let contactRows: Contact[];
     let count: number;
 
-    if (selectedTagIds.length > 0) {
+    if (selectedTagIds.length > 0 && !dateBounds) {
       // Tag filter active — resolve it server-side (join + distinct +
       // windowed total count + pagination) so a tag covering many
       // contacts can't silently truncate the result or overflow an IN
@@ -153,6 +174,42 @@ export default function ContactsPage() {
       const rows = (data ?? []) as { contact: Contact; total_count: number }[];
       contactRows = rows.map((r) => r.contact);
       count = rows.length > 0 ? Number(rows[0].total_count) : 0;
+    } else if (selectedTagIds.length > 0) {
+      // Tag + date. The embedded `!inner` join keeps the filtering and
+      // the exact count server-side (no ID round-trip, no 1000-row cap):
+      // one parent row per matching contact, whatever the tags per
+      // contact.
+      let query = supabase
+        .from('contacts')
+        .select('*, contact_tags!inner(tag_id, created_at)', {
+          count: 'exact',
+        })
+        .in('contact_tags.tag_id', selectedTagIds)
+        .order('created_at', { ascending: false })
+        .range(from, to);
+
+      if (term) {
+        const like = `%${term}%`;
+        query = query.or(
+          `name.ilike.${like},phone.ilike.${like},email.ilike.${like}`
+        );
+      }
+      if (leadBounds?.gte) query = query.gte('created_at', leadBounds.gte);
+      if (leadBounds?.lte) query = query.lte('created_at', leadBounds.lte);
+      if (tagBounds?.gte)
+        query = query.gte('contact_tags.created_at', tagBounds.gte);
+      if (tagBounds?.lte)
+        query = query.lte('contact_tags.created_at', tagBounds.lte);
+
+      const { data, count: exactCount, error } = await query;
+      if (seq !== fetchSeq.current) return; // superseded by a newer fetch
+      if (error) {
+        toast.error(t('toastFailedLoad'));
+        setLoading(false);
+        return;
+      }
+      contactRows = (data ?? []) as unknown as Contact[];
+      count = exactCount ?? 0;
     } else {
       let query = supabase
         .from('contacts')
@@ -164,6 +221,8 @@ export default function ContactsPage() {
         const like = `%${term}%`;
         query = query.or(`name.ilike.${like},phone.ilike.${like},email.ilike.${like}`);
       }
+      if (leadBounds?.gte) query = query.gte('created_at', leadBounds.gte);
+      if (leadBounds?.lte) query = query.lte('created_at', leadBounds.lte);
 
       const { data, count: exactCount, error } = await query;
       if (seq !== fetchSeq.current) return; // superseded by a newer fetch
@@ -207,7 +266,7 @@ export default function ContactsPage() {
 
     setContacts(enriched);
     setLoading(false);
-  }, [supabase, page, search, selectedTagIds, tagsMap, t]);
+  }, [supabase, page, search, selectedTagIds, dateFilter, tagsMap, t]);
 
   // Load-once-on-mount-ish data fetches. Each setter inside runs
   // inside an async promise completion (Supabase await), not
@@ -323,19 +382,40 @@ export default function ContactsPage() {
   const allTags = Object.values(tagsMap).sort((a, b) =>
     a.name.localeCompare(b.name)
   );
-  const hasActiveFilters = search.trim().length > 0 || selectedTagIds.length > 0;
+  const hasActiveFilters =
+    search.trim().length > 0 ||
+    selectedTagIds.length > 0 ||
+    isCompleteDateFilter(dateFilter);
+
+  const dateSummary =
+    isCompleteDateFilter(dateFilter) && dateFilter
+      ? [
+          tDate(`field.${dateFilter.field}`),
+          tDate(`condition.${dateFilter.condition}`),
+          dateFilter.from,
+          dateFilter.condition === 'between' ? `– ${dateFilter.to}` : null,
+        ]
+          .filter(Boolean)
+          .join(' ')
+      : null;
 
   function toggleTagFilter(tagId: string) {
-    setSelectedTagIds((prev) =>
-      prev.includes(tagId)
-        ? prev.filter((id) => id !== tagId)
-        : [...prev, tagId]
-    );
+    const next = selectedTagIds.includes(tagId)
+      ? selectedTagIds.filter((id) => id !== tagId)
+      : [...selectedTagIds, tagId];
+    setSelectedTagIds(next);
+    // "Tag added" needs a tag to ask about.
+    if (next.length === 0) {
+      setDateFilter((filter) =>
+        filter?.field === 'tag_added' ? null : filter
+      );
+    }
     setPage(0);
   }
 
   function clearTagFilters() {
     setSelectedTagIds([]);
+    setDateFilter((filter) => (filter?.field === 'tag_added' ? null : filter));
     setPage(0);
   }
 
@@ -460,6 +540,34 @@ export default function ContactsPage() {
               )}
             </PopoverContent>
           </Popover>
+
+          <Popover>
+            <PopoverTrigger
+              render={
+                <Button
+                  variant="outline"
+                  className="border-border text-muted-foreground hover:bg-muted shrink-0"
+                />
+              }
+            >
+              <Calendar className="size-4" />
+              {t('filterByDate')}
+              {isCompleteDateFilter(dateFilter) && (
+                <span className="ml-1 size-1.5 rounded-full bg-primary" />
+              )}
+            </PopoverTrigger>
+            <PopoverContent align="start" className="w-80 p-3">
+              <DateFilterControls
+                value={dateFilter}
+                onChange={(next) => {
+                  setDateFilter(next);
+                  // The result set changes size — page N may be gone.
+                  setPage(0);
+                }}
+                allowTagAdded={selectedTagIds.length > 0}
+              />
+            </PopoverContent>
+          </Popover>
         </div>
 
         {/* Active tag-filter chips */}
@@ -494,6 +602,26 @@ export default function ContactsPage() {
             >
               {t('clearAll')}
             </button>
+          </div>
+        )}
+
+        {/* Active date-filter chip */}
+        {dateSummary && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
+              <Calendar className="size-3" />
+              {dateSummary}
+              <button
+                onClick={() => {
+                  setDateFilter(null);
+                  setPage(0);
+                }}
+                aria-label={tDate('clear')}
+                className="hover:opacity-70"
+              >
+                <X className="size-3" />
+              </button>
+            </span>
           </div>
         )}
       </div>

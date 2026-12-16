@@ -75,10 +75,18 @@ export function hasDateSpecified(text: string): boolean {
 }
 
 /**
+ * Strips conversational greetings like "good morning" so they are not
+ * misinterpreted as meeting time requests.
+ */
+function stripTimeGreetings(text: string): string {
+  return text.replace(/\bgood\s+(?:morning|afternoon|evening)\b/gi, ' ');
+}
+
+/**
  * Checks whether text mentions a specific time expression.
  */
 export function hasTimeSpecified(text: string): boolean {
-  const lower = text.toLowerCase();
+  const lower = stripTimeGreetings(text).toLowerCase();
   // e.g. 5pm, 10 am, 14:00, at 10, at 5, evening, morning, afternoon, noon
   if (/\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/i.test(lower)) return true;
   if (/\b(?:at|around)\s+\d{1,2}(?::\d{2})?\b/i.test(lower)) return true;
@@ -208,19 +216,19 @@ export function parseBookingSlot(
         targetHour = hour;
         targetMinute = 0;
         isExplicitTime = true;
-      } else if (lower.includes('evening')) {
+      } else if (stripTimeGreetings(lower).includes('evening')) {
         targetHour = 18; // 6 PM
         targetMinute = 0;
         isExplicitTime = true;
-      } else if (lower.includes('morning')) {
+      } else if (stripTimeGreetings(lower).includes('morning')) {
         targetHour = 10; // 10 AM
         targetMinute = 0;
         isExplicitTime = true;
-      } else if (lower.includes('afternoon')) {
+      } else if (stripTimeGreetings(lower).includes('afternoon')) {
         targetHour = 15; // 3 PM
         targetMinute = 0;
         isExplicitTime = true;
-      } else if (lower.includes('noon')) {
+      } else if (stripTimeGreetings(lower).includes('noon')) {
         targetHour = 12;
         targetMinute = 0;
         isExplicitTime = true;

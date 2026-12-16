@@ -113,7 +113,9 @@ export async function buildTenantAiSystemPrompt(
         return `- **${t.name}** (${t.program}): Days: ${days} | Demo Slots: ${slots}${t.notes ? ` (${t.notes})` : ''}`;
       });
       parts.push(
-        `### Team & Teacher Demo Availability (Offer ONLY slots within the next 2 days — today or tomorrow — so leads stay warm; if none fit, ask for their preferred free timing):\n` +
+        `### Team & Teacher Demo Availability (Course-Aligned):\n` +
+        `- Match the customer's discussion/course (GOC, GTC, or custom product) to the teacher(s) assigned to that product (or BOTH), and ONLY offer slots from those matching teachers.\n` +
+        `- Offer ONLY upcoming slots within the next 2 days (today or tomorrow) whose time has NOT already passed; if none fit, ask for their preferred future timing.\n` +
         lines.join('\n')
       );
     }

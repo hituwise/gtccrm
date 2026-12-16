@@ -839,6 +839,53 @@ describe('inbound webhook: business-scoped user IDs (#519)', () => {
     expect(h.state.contactUpdates[0]).toMatchObject({ phone: '16505551234' })
   })
 
+  it('keeps a lead-sheet name when the contact replies', async () => {
+    // The row was imported from the lead sheet with the name the lead
+    // typed; their WhatsApp profile label ("Spreading The Light") must
+    // not replace it on the first inbound message.
+    mockFindExistingContact.mockResolvedValue({
+      id: 'contact-1',
+      name: 'Sayeed Anwar',
+      phone: '918603513783',
+    })
+
+    await runWebhook(
+      {
+        id: 'wamid.KEEPNAME',
+        from: '918603513783',
+        timestamp: '1700000000',
+        type: 'text',
+        text: { body: 'hello' },
+      },
+      [{ profile: { name: 'Spreading The Light' }, wa_id: '918603513783' }],
+    )
+
+    expect(h.state.contactInserts).toHaveLength(0)
+    expect(h.state.contactUpdates).toHaveLength(0)
+  })
+
+  it('replaces a phone-number placeholder with the profile name', async () => {
+    mockFindExistingContact.mockResolvedValue({
+      id: 'contact-1',
+      name: '918603513783',
+      phone: '918603513783',
+    })
+
+    await runWebhook(
+      {
+        id: 'wamid.FILLNAME',
+        from: '918603513783',
+        timestamp: '1700000000',
+        type: 'text',
+        text: { body: 'hello' },
+      },
+      [{ profile: { name: 'Sayeed Anwar' }, wa_id: '918603513783' }],
+    )
+
+    expect(h.state.contactUpdates).toHaveLength(1)
+    expect(h.state.contactUpdates[0]).toMatchObject({ name: 'Sayeed Anwar' })
+  })
+
   it('drops a delivery that carries neither key rather than inventing a contact', async () => {
     mockFindExistingContact.mockResolvedValue(null)
 

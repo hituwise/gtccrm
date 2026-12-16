@@ -61,6 +61,10 @@ import {
   blankListPayload,
 } from "@/components/interactive/interactive-builder"
 import { interactivePayloadPreviewText } from "@/lib/whatsapp/interactive"
+import {
+  collectTemplateSlots,
+  templateHasVariableSlots,
+} from "@/lib/whatsapp/template-slots"
 import { createClient } from "@/lib/supabase/client"
 import {
   childPath,
@@ -550,21 +554,132 @@ function DealPipelineFields({
   )
 }
 
-/** Template dropdown showing approved templates by name + language,
- *  storing both template_name and language. Falls back to manual name +
- *  language inputs when no approved templates are synced yet. */
-function SendTemplateFields({
-  templateName,
-  language,
+/** `select` value used to switch a slot into free-text mode. Never stored in
+ *  the step config — only a literal string or a `{{vars.*}}` token is. */
+const CUSTOM_TEXT_VALUE = "__custom_text__"
+
+/** One selectable source for a template slot: the `{{vars.*}}` token the
+ *  engine interpolates plus the label shown in the picker and preview. */
+interface TemplateVarOption {
+  token: string
+  label: string
+}
+
+/** Render a template body for the builder preview. Contact-backed slots read
+ *  as `[Name]` because the real value only exists at send time; literal
+ *  values show verbatim and unmapped slots keep their `{{n}}`. */
+function previewTemplateBody(
+  text: string,
+  variables: Record<string, string>,
+  labels: Record<string, string>,
+): string {
+  return text.replace(/\{\{(\d+)\}\}/g, (_match, raw: string) => {
+    const value = variables[raw]
+    if (!value || !value.trim()) return `{{${raw}}}`
+    const label = labels[value]
+    return label ? `[${label}]` : value
+  })
+}
+
+/** Map one template slot (a body `{{n}}`, the header's `{{1}}`, or a URL
+ *  button suffix) to a contact field, a custom field, or free text. The
+ *  stored string is either a `{{vars.*}}` token or a literal. */
+function VariableValuePicker({
+  label,
+  value,
+  fieldOptions,
+  customFieldOptions,
   onChange,
   t,
 }: {
-  templateName: string
-  language: string
-  onChange: (patch: { template_name: string; language: string }) => void
+  label: string
+  value: string
+  fieldOptions: TemplateVarOption[]
+  customFieldOptions: TemplateVarOption[]
+  onChange: (v: string) => void
   t: ReturnType<typeof useTranslations>
 }) {
-  const { templates } = useResources()
+  // Local so picking "Custom text" reveals the input even before the user
+  // types anything. A saved literal flips this on automatically below.
+  const [customMode, setCustomMode] = useState(false)
+  const known =
+    fieldOptions.some((o) => o.token === value) ||
+    customFieldOptions.some((o) => o.token === value)
+  const showCustom = customMode || (!known && value.trim() !== "")
+  const selectValue = known ? value : showCustom ? CUSTOM_TEXT_VALUE : ""
+
+  return (
+    <FieldBlock label={label}>
+      <select
+        value={selectValue}
+        onChange={(e) => {
+          const next = e.target.value
+          if (next === CUSTOM_TEXT_VALUE) {
+            setCustomMode(true)
+            if (value !== "") onChange("")
+            return
+          }
+          setCustomMode(false)
+          onChange(next)
+        }}
+        className={SELECT_CLASS}
+      >
+        <option value="">{t("templateVars.choose")}</option>
+        <optgroup label={t("templateVars.contactFields")}>
+          {fieldOptions.map((o) => (
+            <option key={o.token} value={o.token}>
+              {o.label}
+            </option>
+          ))}
+        </optgroup>
+        {customFieldOptions.length > 0 && (
+          <optgroup label={t("templateVars.customFields")}>
+            {customFieldOptions.map((o) => (
+              <option key={o.token} value={o.token}>
+                {o.label}
+              </option>
+            ))}
+          </optgroup>
+        )}
+        <option value={CUSTOM_TEXT_VALUE}>
+          {t("templateVars.customText")}
+        </option>
+      </select>
+      {showCustom && (
+        <Input
+          value={known ? "" : value}
+          onChange={(e) => {
+            setCustomMode(true)
+            onChange(e.target.value)
+          }}
+          placeholder={t("templateVars.customTextPlaceholder")}
+          className="mt-1 bg-muted text-foreground"
+        />
+      )}
+    </FieldBlock>
+  )
+}
+
+/** Template dropdown showing approved templates by name + language,
+ *  storing both template_name and language. Falls back to manual name +
+ *  language inputs when no approved templates are synced yet.
+ *
+ *  Once a template is chosen, its variable slots (body {{n}}, text header,
+ *  URL-button suffixes) get a picker each so authors can point them at
+ *  contact or custom fields instead of typing fixed strings. Values are
+ *  stored as `{{vars.*}}` tokens that the engine interpolates per contact. */
+function SendTemplateFields({
+  config,
+  onChange,
+  t,
+}: {
+  config: Record<string, unknown>
+  onChange: (patch: Record<string, unknown>) => void
+  t: ReturnType<typeof useTranslations>
+}) {
+  const { templates, customFields } = useResources()
+  const templateName = (config.template_name as string) ?? ""
+  const language = (config.language as string) ?? ""
 
   if (templates.length === 0) {
     return (
@@ -595,36 +710,155 @@ function SendTemplateFields({
   // share a name across languages stay distinct.
   const toValue = (name: string, lang: string) => `${name}::${lang}`
   const current = templateName ? toValue(templateName, language) : ""
-  const hasMatch = templates.some(
-    (t) => toValue(t.name, t.language ?? "en_US") === current,
+  const selected = templates.find(
+    (tmpl) => toValue(tmpl.name, tmpl.language ?? "en_US") === current,
+  )
+  const hasMatch = Boolean(selected)
+
+  // Custom field tokens strip the uuid's dashes so they stay inside
+  // `interpolate`'s `[\w.]+` grammar: `{{vars.custom_<hex>}}`.
+  const fieldOptions: TemplateVarOption[] = [
+    { token: "{{vars.name}}", label: t("templateVars.fields.name") },
+    { token: "{{vars.first_name}}", label: t("templateVars.fields.first_name") },
+    { token: "{{vars.phone}}", label: t("templateVars.fields.phone") },
+    { token: "{{vars.email}}", label: t("templateVars.fields.email") },
+    { token: "{{vars.company}}", label: t("templateVars.fields.company") },
+  ]
+  const customFieldOptions: TemplateVarOption[] = customFields.map((f) => ({
+    token: `{{vars.custom_${f.id.replace(/-/g, "")}}}`,
+    label: f.field_name,
+  }))
+  const labels = Object.fromEntries(
+    [...fieldOptions, ...customFieldOptions].map((o) => [o.token, o.label]),
   )
 
+  const slots = selected ? collectTemplateSlots(selected) : null
+  const variables = (config.variables as Record<string, string>) ?? {}
+  const headerValue = (config.header_variable as string) ?? ""
+  const buttonValues =
+    (config.button_variables as Record<string, string>) ?? {}
+
+  // Empty values are dropped rather than stored as "" so the engine never
+  // sends an empty Meta parameter by accident.
+  const setVariable = (key: string, value: string) => {
+    const next = { ...variables }
+    if (value.trim()) next[key] = value
+    else delete next[key]
+    onChange({ variables: next })
+  }
+  const setButtonValue = (index: number, value: string) => {
+    const next = { ...buttonValues }
+    if (value.trim()) next[String(index)] = value
+    else delete next[String(index)]
+    onChange({ button_variables: next })
+  }
+
   return (
-    <FieldBlock label={t("templates.templateLabel")}>
-      <select
-        value={current}
-        onChange={(e) => {
-          const [name, lang] = e.target.value.split("::")
-          onChange({ template_name: name ?? "", language: lang ?? "" })
-        }}
-        className={SELECT_CLASS}
-      >
-        <option value="">{t("templates.select")}</option>
-        {templates.map((tmpl) => {
-          const lang = tmpl.language ?? "en_US"
-          return (
-            <option key={tmpl.id} value={toValue(tmpl.name, lang)}>
-              {tmpl.name} ({lang})
+    <>
+      <FieldBlock label={t("templates.templateLabel")}>
+        <select
+          value={current}
+          onChange={(e) => {
+            const [name, lang] = e.target.value.split("::")
+            const changed = e.target.value !== current
+            onChange({
+              template_name: name ?? "",
+              language: lang ?? "",
+              // Slot positions belong to the previous template; keeping
+              // them would send stale values to the wrong placeholders.
+              ...(changed
+                ? { variables: {}, header_variable: "", button_variables: {} }
+                : {}),
+            })
+          }}
+          className={SELECT_CLASS}
+        >
+          <option value="">{t("templates.select")}</option>
+          {templates.map((tmpl) => {
+            const lang = tmpl.language ?? "en_US"
+            return (
+              <option key={tmpl.id} value={toValue(tmpl.name, lang)}>
+                {tmpl.name} ({lang})
+              </option>
+            )
+          })}
+          {current && !hasMatch && (
+            <option value={current}>
+              {t("templates.unknown", {
+                name: templateName,
+                lang: language || t("templates.unknownLang"),
+              })}
             </option>
-          )
-        })}
-        {current && !hasMatch && (
-          <option value={current}>
-            {t("templates.unknown", { name: templateName, lang: language || t("templates.unknownLang") })}
-          </option>
-        )}
-      </select>
-    </FieldBlock>
+          )}
+        </select>
+      </FieldBlock>
+
+      {selected && slots && templateHasVariableSlots(slots) && (
+        <div className="mt-3 rounded-md border border-border bg-muted/40 p-2">
+          <div className="mb-1 text-xs font-medium text-foreground">
+            {t("templateVars.title")}
+          </div>
+          <p className="mb-2 text-xs text-muted-foreground">
+            {t("templateVars.hint")}
+          </p>
+
+          {slots.headerVarCount > 0 && (
+            <VariableValuePicker
+              key={`${current}-header`}
+              // `{{1}}` must not go through ICU message formatting, which
+              // would treat it as a placeholder — read it raw.
+              label={t.raw("templateVars.headerLabel")}
+              value={headerValue}
+              fieldOptions={fieldOptions}
+              customFieldOptions={customFieldOptions}
+              onChange={(v) => onChange({ header_variable: v })}
+              t={t}
+            />
+          )}
+
+          {slots.bodyVars.length > 0 && (
+            <div className="mb-1 text-xs font-medium text-muted-foreground">
+              {t("templateVars.bodyLabel")}
+            </div>
+          )}
+          {slots.bodyVars.map((n) => (
+            <VariableValuePicker
+              key={`${current}-body-${n}`}
+              label={`{{${n}}}`}
+              value={variables[String(n)] ?? ""}
+              fieldOptions={fieldOptions}
+              customFieldOptions={customFieldOptions}
+              onChange={(v) => setVariable(String(n), v)}
+              t={t}
+            />
+          ))}
+
+          {slots.urlButtonSlots.length > 0 && (
+            <div className="mb-1 text-xs font-medium text-muted-foreground">
+              {t("templateVars.buttonSectionLabel")}
+            </div>
+          )}
+          {slots.urlButtonSlots.map((b) => (
+            <VariableValuePicker
+              key={`${current}-button-${b.index}`}
+              label={t("templateVars.buttonLabel", { text: b.text })}
+              value={buttonValues[String(b.index)] ?? ""}
+              fieldOptions={fieldOptions}
+              customFieldOptions={customFieldOptions}
+              onChange={(v) => setButtonValue(b.index, v)}
+              t={t}
+            />
+          ))}
+
+          <div className="mt-2 whitespace-pre-wrap rounded border border-border bg-background p-2 text-xs text-muted-foreground">
+            <div className="mb-1 font-medium text-foreground">
+              {t("templateVars.preview")}
+            </div>
+            {previewTemplateBody(selected.body_text, variables, labels)}
+          </div>
+        </div>
+      )}
+    </>
   )
 }
 
@@ -1328,12 +1562,7 @@ function StepEditor({
       )
     case "send_template":
       return (
-        <SendTemplateFields
-          templateName={(cfg.template_name as string) ?? ""}
-          language={(cfg.language as string) ?? ""}
-          onChange={(patch) => set(patch)}
-          t={t}
-        />
+        <SendTemplateFields config={cfg} onChange={set} t={t} />
       )
     case "add_tag":
     case "remove_tag":

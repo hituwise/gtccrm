@@ -48,7 +48,12 @@ interface SendTemplateArgs {
   contactId: string
   templateName: string
   language?: string
+  /** Body values, indexed by the template's positional {{n}}. */
   params?: string[]
+  /** Value for a text header's {{1}}. */
+  headerText?: string
+  /** URL-button suffixes keyed by the button's index in `buttons`. */
+  buttonParams?: Record<number, string>
 }
 
 export async function engineSendText(args: SendTextArgs): Promise<{ whatsapp_message_id: string }> {
@@ -175,6 +180,16 @@ async function sendViaMeta(input: SendInput): Promise<{ whatsapp_message_id: str
         templateName: input.templateName,
         language: input.language,
         params: input.params,
+        // Passing the local row lets the shared builder emit the header
+        // and URL/COPY_CODE button components too. Without it only a
+        // body component can be sent, so any template with a text-header
+        // variable or a variable URL button fails at Meta.
+        template: templateRow ?? undefined,
+        messageParams: {
+          body: input.params ?? [],
+          headerText: input.headerText,
+          buttonParams: input.buttonParams,
+        },
       })
       return r.messageId
     }
