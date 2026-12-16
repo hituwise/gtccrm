@@ -6,6 +6,7 @@ import {
 } from '@/lib/automations/engine';
 import { addContactTagIfAbsent } from './tag-write';
 import { MAX_TAG_CHAIN_DEPTH, getTagChainDepth } from './tag-chain';
+import { ensureStudentForInterestTag } from '@/lib/students/sync';
 
 export { MAX_TAG_CHAIN_DEPTH, getTagChainDepth } from './tag-chain';
 
@@ -37,6 +38,24 @@ export async function addContactTagAndDispatch(
   });
 
   if (!added) return { added: false, dispatched: false, reason: 'duplicate' };
+
+  try {
+    const { data: tagRow } = await input.db
+      .from('tags')
+      .select('name')
+      .eq('id', input.tagId)
+      .maybeSingle();
+    if (tagRow?.name) {
+      await ensureStudentForInterestTag(
+        input.db,
+        input.accountId,
+        input.contactId,
+        tagRow.name as string
+      );
+    }
+  } catch (err) {
+    console.warn('[students] auto-pull on tag failed', err);
+  }
 
   const depth = getTagChainDepth(input.context);
   if (depth >= MAX_TAG_CHAIN_DEPTH) {

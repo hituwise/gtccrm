@@ -1,0 +1,183 @@
+import { NextResponse } from 'next/server';
+
+import { requireRole, toErrorResponse } from '@/lib/auth/account';
+import {
+  ensureStudentsPipeline,
+  ensureStudentForInterestTag,
+  upsertStudentFromExternal,
+} from '@/lib/students/sync';
+
+export const dynamic = 'force-dynamic';
+
+export async function GET() {
+  try {
+    const ctx = await requireRole('viewer');
+    const { pipelineId, stages } = await ensureStudentsPipeline(
+      ctx.supabase,
+      ctx.accountId,
+      ctx.userId
+    );
+
+    const { data: deals, error } = await ctx.supabase
+      .from('deals')
+      .select(
+        `
+        id,
+        title,
+        stage_id,
+        status,
+        notes,
+        created_at,
+        updated_at,
+        contact:contacts(
+          id,
+          name,
+          phone,
+          email,
+          contact_tags(tags(id, name, color)),
+          contact_custom_values(value, custom_fields(field_name))
+        )
+      `
+      )
+      .eq('account_id', ctx.accountId)
+      .eq('pipeline_id', pipelineId)
+      .order('updated_at', { ascending: false });
+
+    if (error) {
+      return NextResponse.json({ error: error.message }, { status: 500 });
+    }
+
+    const stageNameById = new Map(stages.map((s) => [s.id, s.name]));
+
+    const students = ((deals ?? []) as Array<Record<string, unknown>>).map(
+      (deal) => {
+        const contact = (
+          Array.isArray(deal.contact) ? deal.contact[0] : deal.contact
+        ) as Record<string, unknown> | null;
+
+        const customMap: Record<string, string> = {};
+        const rawCustom = (contact?.contact_custom_values ?? []) as Array<{
+          value: string;
+          custom_fields:
+            | { field_name?: string }
+            | Array<{ field_name?: string }>
+            | null;
+        }>;
+        for (const cv of rawCustom) {
+          const cf = Array.isArray(cv.custom_fields)
+            ? cv.custom_fields[0]
+            : cv.custom_fields;
+          if (cf?.field_name && cv.value) {
+            customMap[cf.field_name.trim().toLowerCase()] = cv.value;
+          }
+        }
+
+        const tags = ((contact?.contact_tags ?? []) as Array<{
+          tags:
+            | { id: string; name: string; color: string | null }
+            | Array<{ id: string; name: string; color: string | null }>
+            | null;
+        }>)
+          .map((ct) => (Array.isArray(ct.tags) ? ct.tags[0] : ct.tags))
+          .filter(Boolean);
+
+        return {
+          id: deal.id,
+          contactId: contact?.id ?? null,
+          title: deal.title,
+          stageId: deal.stage_id,
+          stage: stageNameById.get(deal.stage_id as string) ?? 'New Lead',
+          status: deal.status,
+          notes: deal.notes ?? '',
+          parentName: (contact?.name as string) ?? '',
+          phone: (contact?.phone as string) ?? '',
+          email: (contact?.email as string) ?? '',
+          childName: customMap['child name'] ?? (deal.title as string) ?? '',
+          childAge: customMap['child age'] ?? '',
+          city: customMap['city'] ?? '',
+          preferredSchedule: customMap['preferred schedule'] ?? '',
+          demoDate: customMap['demo date'] ?? '',
+          demoTime: customMap['demo time'] ?? '',
+          assignedTeacher: customMap['assigned teacher'] ?? '',
+          erpLeadId: customMap['erp lead id'] ?? '',
+          erpStatus: customMap['erp status'] ?? '',
+          tags,
+          createdAt: deal.created_at,
+          updatedAt: deal.updated_at,
+        };
+      }
+    );
+
+    return NextResponse.json({ pipelineId, stages, students });
+  } catch (err) {
+    return toErrorResponse(err);
+  }
+}
+
+export async function POST(request: Request) {
+  try {
+    const ctx = await requireRole('agent');
+    const body = (await request.json().catch(() => null)) as Record<
+      string,
+      unknown
+    > | null;
+
+    if (body?.action === 'import_tags') {
+      const { data: tagRows } = await ctx.supabase
+        .from('tags')
+        .select('id, name')
+        .eq('account_id', ctx.accountId)
+        .in('name', ['ABACUS_KIDS_INTEREST', 'DEMO_REQUESTED', 'goc_nurture']);
+
+      let imported = 0;
+      for (const tag of (tagRows ?? []) as Array<{ id: string; name: string }>) {
+        const { data: ctRows } = await ctx.supabase
+          .from('contact_tags')
+          .select('contact_id')
+          .eq('tag_id', tag.id);
+
+        for (const row of (ctRows ?? []) as Array<{ contact_id: string }>) {
+          await ensureStudentForInterestTag(
+            ctx.supabase,
+            ctx.accountId,
+            row.contact_id,
+            tag.name
+          );
+          imported++;
+        }
+      }
+      return NextResponse.json({ ok: true, imported });
+    }
+
+    const phone = typeof body?.phone === 'string' ? body.phone.trim() : '';
+    if (!phone) {
+      return NextResponse.json({ error: 'phone is required' }, { status: 400 });
+    }
+
+    const result = await upsertStudentFromExternal(ctx.supabase, ctx.accountId, {
+      phone,
+      parentName:
+        typeof body?.parentName === 'string' ? body.parentName : undefined,
+      email: typeof body?.email === 'string' ? body.email : undefined,
+      childName: typeof body?.childName === 'string' ? body.childName : undefined,
+      childAge: typeof body?.childAge === 'string' ? body.childAge : undefined,
+      city: typeof body?.city === 'string' ? body.city : undefined,
+      preferredSchedule:
+        typeof body?.preferredSchedule === 'string'
+          ? body.preferredSchedule
+          : undefined,
+      stage: typeof body?.stage === 'string' ? body.stage : 'New Lead',
+      demoDate: typeof body?.demoDate === 'string' ? body.demoDate : undefined,
+      demoTime: typeof body?.demoTime === 'string' ? body.demoTime : undefined,
+      assignedTeacher:
+        typeof body?.assignedTeacher === 'string'
+          ? body.assignedTeacher
+          : undefined,
+      notes: typeof body?.notes === 'string' ? body.notes : undefined,
+    });
+
+    return NextResponse.json({ ok: true, ...result }, { status: 201 });
+  } catch (err) {
+    return toErrorResponse(err);
+  }
+}
