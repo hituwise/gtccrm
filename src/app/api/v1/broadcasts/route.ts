@@ -22,6 +22,7 @@
 //               "total_recipients", "accepted", "rejected" } }
 // ============================================================
 
+import { NextResponse } from 'next/server';
 import { after } from 'next/server';
 
 import { requireApiKey } from '@/lib/auth/api-context';
@@ -41,6 +42,7 @@ import {
   createBroadcast,
   deliverBroadcast,
   BroadcastError,
+  InsufficientBalanceError,
 } from '@/lib/whatsapp/broadcast-core';
 
 export async function POST(request: Request) {
@@ -99,6 +101,17 @@ export async function POST(request: Request) {
       202
     );
   } catch (err) {
+    if (err instanceof InsufficientBalanceError) {
+      return NextResponse.json(
+        {
+          error: 'insufficient_balance',
+          required: err.required,
+          balance: err.balance,
+          currency: err.currency,
+        },
+        { status: 402 }
+      );
+    }
     if (err instanceof BroadcastError) {
       return fail(err.code, err.message, err.status);
     }

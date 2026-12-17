@@ -4,12 +4,145 @@ import { decrypt } from '@/lib/whatsapp/encryption';
 
 export const DEFAULT_RATES = {
   currency: 'INR',
-  marketing_rate: 0.88,
-  utility_rate: 0.15,
-  auth_rate: 0.15,
-  service_rate: 0.30,
+  marketing_rate: 0.8631,
+  utility_rate: 0.115,
+  auth_rate: 0.115,
+  service_rate: 0.115,
   low_balance_threshold: 100.00,
 };
+
+export interface MessagingLimitSnapshot {
+  tier: string | null;
+  max_unique_users_24h: number | 'Unlimited' | null;
+  source: 'meta';
+  synced_at: string;
+  last_error: string | null;
+}
+
+const tierCache = new Map<
+  string,
+  { expiresAt: number; data: MessagingLimitSnapshot }
+>();
+
+const TIER_MAP: Record<string, number | 'Unlimited'> = {
+  TIER_50: 50,
+  TIER_250: 250,
+  TIER_1K: 1000,
+  TIER_10K: 10000,
+  TIER_100K: 100000,
+  TIER_UNLIMITED: 'Unlimited',
+};
+
+export function mapMessagingTier(
+  tier?: string | null
+): number | 'Unlimited' | null {
+  if (!tier) return null;
+  return TIER_MAP[tier.toUpperCase()] ?? null;
+}
+
+export async function getMessagingLimitSnapshot(
+  db: SupabaseClient,
+  accountId: string,
+  forceRefresh = false
+): Promise<MessagingLimitSnapshot> {
+  const cached = tierCache.get(accountId);
+  if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+
+  const nowIso = new Date().toISOString();
+  try {
+    const { data: config, error } = await db
+      .from('whatsapp_config')
+      .select('waba_id, phone_number_id, access_token')
+      .eq('account_id', accountId)
+      .maybeSingle();
+
+    if (error || !config?.access_token) {
+      const snap: MessagingLimitSnapshot = {
+        tier: cached?.data.tier ?? null,
+        max_unique_users_24h: cached?.data.max_unique_users_24h ?? null,
+        source: 'meta',
+        synced_at: nowIso,
+        last_error: 'WhatsApp config not found',
+      };
+      return snap;
+    }
+
+    const token = decrypt(config.access_token);
+    let tier: string | null = null;
+    let lastError: string | null = null;
+
+    // 1. Check WABA node (whatsapp_business_manager_messaging_limit / messaging_limit_tier)
+    if (config.waba_id) {
+      const wabaRes = await fetch(
+        `https://graph.facebook.com/v21.0/${config.waba_id}?fields=id,name,whatsapp_business_manager_messaging_limit,messaging_limit_tier`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      ).catch(() => null);
+      if (wabaRes?.ok) {
+        const wJson = (await wabaRes.json().catch(() => ({}))) as Record<string, unknown>;
+        const raw =
+          (wJson.messaging_limit_tier as string | undefined) ||
+          (wJson.whatsapp_business_manager_messaging_limit as string | undefined);
+        if (raw) tier = raw;
+      } else if (wabaRes) {
+        const errBody = (await wabaRes.json().catch(() => ({}))) as { error?: { message?: string } };
+        lastError = errBody?.error?.message || `WABA HTTP ${wabaRes.status}`;
+      }
+    }
+
+    // 2. Fallback / confirm on Phone Number node
+    if (!tier && config.phone_number_id) {
+      const phoneRes = await fetch(
+        `https://graph.facebook.com/v21.0/${config.phone_number_id}?fields=messaging_limit_tier,whatsapp_business_manager_messaging_limit`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      ).catch(() => null);
+      if (phoneRes?.ok) {
+        const pJson = (await phoneRes.json().catch(() => ({}))) as Record<string, unknown>;
+        const raw =
+          (pJson.messaging_limit_tier as string | undefined) ||
+          (pJson.whatsapp_business_manager_messaging_limit as string | undefined);
+        if (raw) {
+          tier = raw;
+          lastError = null;
+        }
+      } else if (phoneRes && !lastError) {
+        const errBody = (await phoneRes.json().catch(() => ({}))) as { error?: { message?: string } };
+        lastError = errBody?.error?.message || `Phone HTTP ${phoneRes.status}`;
+      }
+    }
+
+    const snap: MessagingLimitSnapshot = {
+      tier: tier ?? cached?.data.tier ?? null,
+      max_unique_users_24h:
+        mapMessagingTier(tier) ?? cached?.data.max_unique_users_24h ?? null,
+      source: 'meta',
+      synced_at: nowIso,
+      last_error: tier ? null : lastError,
+    };
+
+    tierCache.set(accountId, {
+      expiresAt: Date.now() + 15 * 60 * 1000,
+      data: snap,
+    });
+    return snap;
+  } catch (err) {
+    return {
+      tier: cached?.data.tier ?? null,
+      max_unique_users_24h: cached?.data.max_unique_users_24h ?? null,
+      source: 'meta',
+      synced_at: nowIso,
+      last_error: err instanceof Error ? err.message : 'Meta sync error',
+    };
+  }
+}
+
+export function getTemplateRateInr(category?: string | null): number {
+  const cat = String(category ?? '').trim().toUpperCase();
+  if (cat === 'UTILITY') return DEFAULT_RATES.utility_rate;
+  if (cat === 'AUTHENTICATION' || cat === 'AUTH') return DEFAULT_RATES.auth_rate;
+  return DEFAULT_RATES.marketing_rate;
+}
 
 const WALLET_FALLBACK_PREFIX = '__wacrm_wallet__:';
 
@@ -81,13 +214,11 @@ export async function getMetaBillingDetails(
 
     const wabaJson = wabaRes && wabaRes.ok ? await wabaRes.json().catch(() => ({})) : {};
 
-    // 2. Fetch Phone quality rating and messaging limit tier if available
+    // 2. Fetch Phone quality rating and messaging limit tier via cached Meta sync
     let qualityRating = 'GREEN';
-    let messagingLimitTier: string | undefined;
-    let messagingLimitMax: number | null | undefined;
     if (phoneNumberId) {
       const phoneRes = await fetch(
-        `https://graph.facebook.com/v21.0/${phoneNumberId}?fields=quality_rating,verified_name,messaging_limit_tier`,
+        `https://graph.facebook.com/v21.0/${phoneNumberId}?fields=quality_rating,verified_name`,
         {
           headers: { Authorization: `Bearer ${token}` },
         }
@@ -95,20 +226,11 @@ export async function getMetaBillingDetails(
       if (phoneRes && phoneRes.ok) {
         const phoneJson = await phoneRes.json().catch(() => ({}));
         if (phoneJson.quality_rating) qualityRating = phoneJson.quality_rating;
-        if (phoneJson.messaging_limit_tier) {
-          messagingLimitTier = phoneJson.messaging_limit_tier;
-          const tierMap: Record<string, number | null> = {
-            TIER_50: 50,
-            TIER_250: 250,
-            TIER_1K: 1000,
-            TIER_10K: 10000,
-            TIER_100K: 100000,
-            TIER_UNLIMITED: null,
-          };
-          messagingLimitMax = tierMap[phoneJson.messaging_limit_tier] ?? null;
-        }
       }
     }
+    const limitSnap = await getMessagingLimitSnapshot(db, accountId);
+    const messagingLimitTier = limitSnap.tier ?? undefined;
+    const messagingLimitMax = limitSnap.max_unique_users_24h;
 
     // 3. Fetch 30-day Pricing Analytics directly from Meta Graph API
     const start = Math.floor(Date.now() / 1000) - 30 * 24 * 3600;

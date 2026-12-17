@@ -30,6 +30,25 @@ import { extractVariableIndices } from '@/lib/whatsapp/template-validators';
 import { syncBroadcastMessagesToConversation } from '@/lib/whatsapp/broadcast-inbox-sync';
 import type { MessageTemplate } from '@/types';
 import { findOrCreateContact } from '@/lib/api/v1/contacts';
+import {
+  calculateBroadcastCost,
+  getAccountWallet,
+  updateMetaCurrentBalance,
+} from '@/lib/billing/wallet';
+
+/** Thrown by createBroadcast when wallet balance cannot cover the broadcast. */
+export class InsufficientBalanceError extends Error {
+  readonly required: number;
+  readonly balance: number;
+  readonly currency: string;
+  constructor(required: number, balance: number, currency = 'INR') {
+    super('Insufficient wallet balance');
+    this.name = 'InsufficientBalanceError';
+    this.required = Math.round(required * 100) / 100;
+    this.balance = Math.round(balance * 100) / 100;
+    this.currency = currency;
+  }
+}
 
 /** Thrown by createBroadcast on a caller-visible failure; route maps it. */
 export class BroadcastError extends Error {
@@ -232,6 +251,17 @@ export async function createBroadcast(
     );
   }
 
+  // Pre-flight wallet balance check (India list rates: Marketing ₹0.8631, Utility/Auth ₹0.115)
+  const cost = calculateBroadcastCost(templateRow.category, deduped.length);
+  const wallet = await getAccountWallet(db, accountId);
+  if (cost.totalCost > wallet.balance) {
+    throw new InsufficientBalanceError(
+      cost.totalCost,
+      wallet.balance,
+      wallet.currency || 'INR'
+    );
+  }
+
   // Persist the broadcast + its recipients. The count columns
   // (sent/delivered/read/replied/failed) are owned by the DB aggregate
   // trigger (migrations 003/005) and derived purely from
@@ -358,7 +388,37 @@ export async function deliverBroadcast(
   db: SupabaseClient,
   plan: BroadcastPlan
 ): Promise<void> {
-  for (const recipient of plan.planned) {
+  const { costPerMessage: unitRate } = calculateBroadcastCost(
+    plan.templateRow?.category,
+    1
+  );
+  let runningBalance = plan.accountId
+    ? (await getAccountWallet(db, plan.accountId)).balance
+    : Number.POSITIVE_INFINITY;
+
+  for (let i = 0; i < plan.planned.length; i++) {
+    const recipient = plan.planned[i];
+
+    if (plan.accountId && runningBalance < unitRate) {
+      const remainingIds = plan.planned
+        .slice(i)
+        .map((r) => r.recipientRowId);
+      if (remainingIds.length > 0) {
+        await db
+          .from('broadcast_recipients')
+          .update({
+            status: 'failed',
+            error_message: 'insufficient_balance',
+          })
+          .in('id', remainingIds);
+      }
+      await db
+        .from('broadcasts')
+        .update({ status: 'failed', updated_at: new Date().toISOString() })
+        .eq('id', plan.broadcastId);
+      return;
+    }
+
     const variants = phoneVariants(recipient.phone);
     let sentMessageId: string | null = null;
     let lastError: string | null = null;
@@ -389,6 +449,13 @@ export async function deliverBroadcast(
     }
 
     if (sentMessageId) {
+      if (plan.accountId && Number.isFinite(runningBalance)) {
+        runningBalance = Math.max(
+          0,
+          Math.round((runningBalance - unitRate) * 10000) / 10000
+        );
+        await updateMetaCurrentBalance(db, plan.accountId, runningBalance);
+      }
       await db
         .from('broadcast_recipients')
         .update({

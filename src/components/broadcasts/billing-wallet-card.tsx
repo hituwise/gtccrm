@@ -34,6 +34,11 @@ export function BillingWalletCard({ onFundsUpdated }: BillingWalletCardProps = {
   const [refreshing, setRefreshing] = useState(false);
   const [showRatesModal, setShowRatesModal] = useState(false);
   const [showUsageModal, setShowUsageModal] = useState(false);
+  const [showAddFundsModal, setShowAddFundsModal] = useState(false);
+  const [walletBalance, setWalletBalance] = useState<number>(0);
+  const [topupAmount, setTopupAmount] = useState<string>("500");
+  const [topupNote, setTopupNote] = useState<string>("Wallet Top-up");
+  const [addingFunds, setAddingFunds] = useState(false);
 
   async function loadBilling(isManual = false) {
     if (isManual) setRefreshing(true);
@@ -43,6 +48,11 @@ export function BillingWalletCard({ onFundsUpdated }: BillingWalletCardProps = {
       const data = await res.json();
       if (data.metaBilling) {
         setMetaBilling(data.metaBilling);
+      }
+      if (typeof data.wallet?.balance === "number") {
+        setWalletBalance(data.wallet.balance);
+      } else if (typeof data.metaBilling?.currentBalance === "number") {
+        setWalletBalance(data.metaBilling.currentBalance);
       }
       if (isManual) {
         toast.success("Meta billing data refreshed");
@@ -122,14 +132,22 @@ export function BillingWalletCard({ onFundsUpdated }: BillingWalletCardProps = {
             Rate Card
           </Button>
 
-          {/* Primary CTA: Go to Meta Account to Add Funds */}
+          <Button
+            size="sm"
+            onClick={() => setShowAddFundsModal(true)}
+            className="h-8 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium px-3.5 shadow-sm"
+          >
+            + Add Funds
+          </Button>
+
+          {/* Secondary CTA: Go to Meta Account */}
           <a
             href={metaBillingUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-medium px-3.5 py-1.5 text-xs shadow-sm transition-colors"
+            className="inline-flex items-center gap-1 rounded-lg border border-border px-3 py-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
           >
-            <span>Go to Meta Account &amp; Add Funds</span>
+            <span>Meta Hub</span>
             <ArrowUpRight className="h-3.5 w-3.5" />
           </a>
         </div>
@@ -166,10 +184,10 @@ export function BillingWalletCard({ onFundsUpdated }: BillingWalletCardProps = {
 
       {/* Live Meta Account Stats Cards */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-        {/* Payment Account */}
+        {/* Wallet Balance */}
         <div className="rounded-xl border border-primary/20 bg-primary/5 p-3 space-y-1 relative">
           <div className="flex items-center justify-between text-muted-foreground text-xs">
-            <span className="font-medium text-foreground">Payment Method</span>
+            <span className="font-medium text-foreground">Wallet Balance</span>
             <button
               type="button"
               onClick={() => loadBilling(true)}
@@ -180,20 +198,22 @@ export function BillingWalletCard({ onFundsUpdated }: BillingWalletCardProps = {
               <RefreshCw className={`h-3 w-3 ${refreshing ? "animate-spin" : ""}`} /> Refresh
             </button>
           </div>
-          <div className="text-lg font-extrabold text-primary flex items-center gap-1.5 pt-0.5">
-            <ShieldCheck className="h-4 w-4 text-emerald-500" />
-            Meta Prepaid
+          <div className="text-xl font-extrabold text-primary flex items-center gap-1.5 pt-0.5">
+            {loading ? (
+              <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
+            ) : (
+              `₹${walletBalance.toFixed(2)}`
+            )}
           </div>
           <div className="flex items-center justify-between text-[11px] text-muted-foreground pt-0.5">
-            <span>Live Balance:</span>
-            <a
-              href={metaBillingUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-primary font-medium hover:underline inline-flex items-center gap-0.5"
+            <span>Prepaid INR</span>
+            <button
+              type="button"
+              onClick={() => setShowAddFundsModal(true)}
+              className="text-primary font-medium hover:underline"
             >
-              Meta Hub <ExternalLink className="h-2.5 w-2.5" />
-            </a>
+              + Add funds
+            </button>
           </div>
         </div>
 
@@ -254,12 +274,13 @@ export function BillingWalletCard({ onFundsUpdated }: BillingWalletCardProps = {
           <div className="text-xl font-bold text-foreground">
             {loading ? (
               <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
-            ) : metaBilling?.messagingLimitMax ? (
-              `${metaBilling.messagingLimitMax.toLocaleString()} / day`
-            ) : metaBilling?.messagingLimitTier === "TIER_UNLIMITED" ? (
+            ) : metaBilling?.messagingLimitMax === "Unlimited" ||
+              metaBilling?.messagingLimitTier === "TIER_UNLIMITED" ? (
               "Unlimited"
+            ) : typeof metaBilling?.messagingLimitMax === "number" ? (
+              `${metaBilling.messagingLimitMax.toLocaleString()} / day`
             ) : (
-              metaBilling?.messagingLimitTier || "1,000 / day"
+              metaBilling?.messagingLimitTier || "Syncing..."
             )}
           </div>
           <p className="text-[11px] text-muted-foreground">
@@ -403,6 +424,97 @@ export function BillingWalletCard({ onFundsUpdated }: BillingWalletCardProps = {
               </div>
             )}
           </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Modal: Add Funds */}
+      <Dialog open={showAddFundsModal} onOpenChange={setShowAddFundsModal}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Wallet className="h-5 w-5 text-emerald-500" />
+              Add Wallet Funds (INR)
+            </DialogTitle>
+            <DialogDescription>
+              Credit your LeadPilot messaging wallet for broadcasts.
+            </DialogDescription>
+          </DialogHeader>
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const amt = Number(topupAmount);
+              if (!Number.isFinite(amt) || amt <= 0) {
+                toast.error("Enter a valid positive INR amount");
+                return;
+              }
+              setAddingFunds(true);
+              try {
+                const res = await fetch("/api/billing/funds", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    amount: amt,
+                    description: topupNote || "Wallet Top-up",
+                  }),
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.error || "Top-up failed");
+                setWalletBalance(data.newBalance ?? walletBalance + amt);
+                setShowAddFundsModal(false);
+                toast.success(`Added ₹${amt.toFixed(2)} to wallet!`);
+                onFundsUpdated?.();
+              } catch (err) {
+                toast.error(
+                  err instanceof Error ? err.message : "Could not add funds"
+                );
+              } finally {
+                setAddingFunds(false);
+              }
+            }}
+            className="space-y-3"
+          >
+            <div>
+              <label className="text-xs font-medium text-muted-foreground">
+                Amount (INR ₹)
+              </label>
+              <input
+                type="number"
+                min="1"
+                step="0.01"
+                required
+                value={topupAmount}
+                onChange={(e) => setTopupAmount(e.target.value)}
+                className="mt-1 w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+              />
+            </div>
+            <div>
+              <label className="text-xs font-medium text-muted-foreground">
+                Note / Reference
+              </label>
+              <input
+                type="text"
+                value={topupNote}
+                onChange={(e) => setTopupNote(e.target.value)}
+                className="mt-1 w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setShowAddFundsModal(false)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                disabled={addingFunds}
+                className="bg-emerald-600 hover:bg-emerald-700 text-white"
+              >
+                {addingFunds ? "Adding..." : "Credit Wallet"}
+              </Button>
+            </div>
+          </form>
         </DialogContent>
       </Dialog>
     </div>

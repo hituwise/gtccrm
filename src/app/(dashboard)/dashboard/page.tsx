@@ -33,6 +33,7 @@ import { ConversationsChart } from '@/components/dashboard/conversations-chart'
 import { PipelineDonut } from '@/components/dashboard/pipeline-donut'
 import { ResponseTimeChart } from '@/components/dashboard/response-time-chart'
 import { ActivityFeed } from '@/components/dashboard/activity-feed'
+import { BillingWalletCard } from '@/components/broadcasts/billing-wallet-card'
 
 import { useTranslations } from 'next-intl'
 
@@ -187,6 +188,9 @@ export default function DashboardPage() {
           </>
         )}
       </div>
+
+      {/* Wallet Balance, Add Funds & Meta Daily Limit */}
+      <BillingWalletCard />
 
       {/* Quick actions */}
       <QuickActions />

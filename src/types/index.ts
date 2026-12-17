@@ -435,7 +435,9 @@ export interface MetaBillingDetails {
   businessVerificationStatus?: string;
   qualityRating?: string;
   messagingLimitTier?: string;
-  messagingLimitMax?: number | null;
+  messagingLimitMax?: number | string | null;
+  messagingLimitSyncedAt?: string;
+  messagingLimitError?: string | null;
   billingHubUrl: string;
   whatsappManagerUrl: string;
   currentBalance: number;
