@@ -153,6 +153,23 @@ export function BillingWalletCard({ onFundsUpdated }: BillingWalletCardProps = {
         </div>
       </div>
 
+      {/* Low Balance Alert Banner (<= ₹100) */}
+      {!loading && walletBalance <= 100 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+          <span>
+            <strong>Low Wallet Balance (₹{walletBalance.toFixed(2)}):</strong>{" "}
+            Balance is at or below ₹100. Add funds in Meta Billing Hub and update LeadPilot to avoid interrupted broadcasts.
+          </span>
+          <Button
+            size="sm"
+            onClick={() => setShowAddFundsModal(true)}
+            className="h-7 bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-semibold"
+          >
+            + Add Funds
+          </Button>
+        </div>
+      )}
+
       {/* Notice Banner: Meta Account Guidance */}
       <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3.5 text-xs text-emerald-900 dark:text-emerald-200">
         <div className="flex items-start gap-2.5">

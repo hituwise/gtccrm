@@ -15,12 +15,15 @@ export async function GET(request: Request) {
       getMessagingLimitSnapshot(ctx.supabase, ctx.accountId),
     ]);
 
+    const threshold = wallet.low_balance_threshold ?? 100;
     return ok({
       account: { id: ctx.accountId, name },
       key: { id: ctx.keyId, scopes: ctx.scopes },
       wallet: {
         currency: wallet.currency || 'INR',
         balance: wallet.balance,
+        low_balance_threshold: threshold,
+        low_balance: wallet.balance <= threshold,
       },
       messaging_limit: messagingLimit,
     });
