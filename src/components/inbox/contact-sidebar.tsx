@@ -95,6 +95,41 @@ export function ContactSidebar({
   const [addingNote, setAddingNote] = useState(false);
   const [bookings, setBookings] = useState<CalendarBooking[]>([]);
   const [bookMeetingOpen, setBookMeetingOpen] = useState(false);
+  const [feeOpen, setFeeOpen] = useState(false);
+  const [savingFee, setSavingFee] = useState(false);
+  const [feeSummary, setFeeSummary] = useState<{
+    offerPrice: number;
+    feePaid: number;
+    feePending: number;
+  }>({ offerPrice: 0, feePaid: 0, feePending: 0 });
+  const [feeForm, setFeeForm] = useState({
+    course: "GTC",
+    offerPrice: "",
+    amountReceived: "",
+    note: "",
+  });
+
+  const loadFeeSummary = useCallback(async () => {
+    if (!contact) return;
+    try {
+      const res = await fetch(`/api/contacts/${contact.id}/enroll-fee`, {
+        cache: "no-store",
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        offerPrice: number;
+        feePaid: number;
+        feePending: number;
+      };
+      setFeeSummary(data);
+      setFeeForm((prev) => ({
+        ...prev,
+        offerPrice: data.offerPrice > 0 ? String(data.offerPrice) : prev.offerPrice,
+      }));
+    } catch {
+      // non-blocking
+    }
+  }, [contact]);
 
   const fetchContactData = useCallback(async () => {
     if (!contact) return;
@@ -588,6 +623,153 @@ export function ContactSidebar({
                 </>
               )}
             </div>
+          </div>
+
+          {/* Divider */}
+          <div className="my-4 border-t border-border" />
+
+          {/* Enroll & Fee Tracking */}
+          <div>
+            <div className="flex items-center justify-between px-1">
+              <div className="flex items-center gap-2 text-xs font-medium uppercase tracking-wider text-muted-foreground">
+                <DollarSign className="h-3 w-3" />
+                Enroll & Fees
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!feeOpen) void loadFeeSummary();
+                  setFeeOpen((v) => !v);
+                }}
+                className="text-[11px] font-medium text-primary hover:underline"
+              >
+                {feeOpen ? "Close" : "Record Fee"}
+              </button>
+            </div>
+
+            {feeSummary.offerPrice > 0 || feeSummary.feePaid > 0 ? (
+              <div className="mt-2 grid grid-cols-3 gap-1 rounded-md border border-border bg-muted/30 p-2 text-center text-[11px]">
+                <div>
+                  <div className="text-muted-foreground">Offer</div>
+                  <div className="font-semibold">₹{feeSummary.offerPrice}</div>
+                </div>
+                <div>
+                  <div className="text-muted-foreground">Paid</div>
+                  <div className="font-semibold text-emerald-400">
+                    ₹{feeSummary.feePaid}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-muted-foreground">Pending</div>
+                  <div className="font-semibold text-amber-400">
+                    ₹{feeSummary.feePending}
+                  </div>
+                </div>
+              </div>
+            ) : null}
+
+            {feeOpen && contact ? (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setSavingFee(true);
+                  try {
+                    const res = await fetch(
+                      `/api/contacts/${contact.id}/enroll-fee`,
+                      {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(feeForm),
+                      }
+                    );
+                    const data = (await res.json()) as {
+                      ok?: boolean;
+                      offerPrice?: number;
+                      feePaid?: number;
+                      feePending?: number;
+                      error?: string;
+                    };
+                    if (!res.ok) throw new Error(data.error || "Failed");
+                    setFeeSummary({
+                      offerPrice: data.offerPrice ?? 0,
+                      feePaid: data.feePaid ?? 0,
+                      feePending: data.feePending ?? 0,
+                    });
+                    setFeeForm((p) => ({ ...p, amountReceived: "", note: "" }));
+                    setFeeOpen(false);
+                    toast.success("Fee recorded & enrollment tags updated!");
+                    void fetchContactData();
+                  } catch (err) {
+                    toast.error(
+                      err instanceof Error ? err.message : "Could not record fee"
+                    );
+                  } finally {
+                    setSavingFee(false);
+                  }
+                }}
+                className="mt-2 space-y-2 rounded-md border border-border bg-muted/20 p-2.5 text-xs"
+              >
+                <div className="flex gap-1.5">
+                  {(["GTC", "GOC"] as const).map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() => setFeeForm((p) => ({ ...p, course: c }))}
+                      className={`flex-1 rounded border py-1 text-[11px] font-medium ${
+                        feeForm.course === c
+                          ? "border-primary bg-primary text-primary-foreground"
+                          : "border-border bg-background text-muted-foreground"
+                      }`}
+                    >
+                      {c}
+                    </button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <input
+                    type="number"
+                    min="0"
+                    placeholder="Offer ₹ (e.g. 5999)"
+                    value={feeForm.offerPrice}
+                    onChange={(e) =>
+                      setFeeForm((p) => ({ ...p, offerPrice: e.target.value }))
+                    }
+                    className="w-full rounded border border-border bg-background px-2 py-1 text-xs"
+                  />
+                  <input
+                    type="number"
+                    min="0"
+                    required
+                    placeholder="Paid Now ₹"
+                    value={feeForm.amountReceived}
+                    onChange={(e) =>
+                      setFeeForm((p) => ({
+                        ...p,
+                        amountReceived: e.target.value,
+                      }))
+                    }
+                    className="w-full rounded border border-border bg-background px-2 py-1 text-xs"
+                  />
+                </div>
+                <input
+                  type="text"
+                  placeholder="Note (e.g. UPI / Part 1)"
+                  value={feeForm.note}
+                  onChange={(e) =>
+                    setFeeForm((p) => ({ ...p, note: e.target.value }))
+                  }
+                  className="w-full rounded border border-border bg-background px-2 py-1 text-xs"
+                />
+                <Button
+                  type="submit"
+                  size="sm"
+                  className="h-7 w-full text-xs"
+                  disabled={savingFee}
+                >
+                  {savingFee ? "Saving..." : "Save Fee & Sync Tags"}
+                </Button>
+              </form>
+            ) : null}
           </div>
 
           {/* Divider */}
