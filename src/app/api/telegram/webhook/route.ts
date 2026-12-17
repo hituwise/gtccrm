@@ -303,7 +303,7 @@ export async function POST(request: Request) {
       if (/^\/teachers$/i.test(trimmedText)) {
         const { data: teachers } = await db
           .from('team_teachers')
-          .select('name, program, is_active, weekly_days, daily_slots')
+          .select('name, program, is_active, weekly_days, daily_slots, day_slots')
           .eq('account_id', accountId)
           .order('created_at', { ascending: true });
 
@@ -311,10 +311,20 @@ export async function POST(request: Request) {
           await sendTelegramMessage('No teachers configured yet.', String(msg.chat.id));
         } else {
           const list = teachers
-            .map(
-              (t) =>
-                `• ${t.name} [${t.program}] (${t.is_active ? 'Active' : 'Paused'})\n  Days: ${(t.weekly_days || []).map((d: string) => d.slice(0, 3)).join(', ')}\n  Slots: ${(t.daily_slots || []).join(', ')}`
-            )
+            .map((t) => {
+              const ds =
+                t.day_slots && typeof t.day_slots === 'object' && !Array.isArray(t.day_slots)
+                  ? (t.day_slots as Record<string, string[]>)
+                  : {};
+              const dayEntries = Object.entries(ds);
+              if (dayEntries.length > 0) {
+                const dayLines = dayEntries
+                  .map(([d, s]) => `    ${d.slice(0, 3)}: ${(s || []).join(', ')}`)
+                  .join('\n');
+                return `• ${t.name} [${t.program}] (${t.is_active ? 'Active' : 'Paused'})\n${dayLines}`;
+              }
+              return `• ${t.name} [${t.program}] (${t.is_active ? 'Active' : 'Paused'})\n  Days: ${(t.weekly_days || []).map((d: string) => d.slice(0, 3)).join(', ')}\n  Slots: ${(t.daily_slots || []).join(', ')}`;
+            })
             .join('\n\n');
           await sendTelegramMessage(
             `Teachers & Demo Availability:\n\n${list}\n\nTo update slots: /teacher Name | 10:00 AM, 4:00 PM, 6:00 PM`,

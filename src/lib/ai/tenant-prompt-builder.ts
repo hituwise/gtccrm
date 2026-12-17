@@ -101,21 +101,49 @@ export async function buildTenantAiSystemPrompt(
   try {
     const { data: teachers } = await db
       .from('team_teachers')
-      .select('name, program, weekly_days, daily_slots, notes')
+      .select('name, program, weekly_days, daily_slots, day_slots, notes')
       .eq('account_id', accountId)
       .eq('is_active', true)
       .order('created_at', { ascending: true });
 
     if (Array.isArray(teachers) && teachers.length > 0) {
+      const now = new Date();
+      const tomorrow = new Date(now.getTime() + 86_400_000);
+      const fmtDay = (d: Date) =>
+        new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Kolkata', weekday: 'long' }).format(d);
+      const fmtTime = (d: Date) =>
+        new Intl.DateTimeFormat('en-US', {
+          timeZone: 'Asia/Kolkata',
+          hour: 'numeric',
+          minute: '2-digit',
+          hour12: true,
+        }).format(d);
+      const todayDay = fmtDay(now);
+      const tomorrowDay = fmtDay(tomorrow);
+
       const lines = teachers.map((t) => {
+        const daySlots =
+          t.day_slots && typeof t.day_slots === 'object' && !Array.isArray(t.day_slots)
+            ? (t.day_slots as Record<string, string[]>)
+            : {};
+        const hasDayWise = Object.keys(daySlots).length > 0;
+        if (hasDayWise) {
+          const scheduleStr = Object.entries(daySlots)
+            .map(([day, slots]) => `${day}: ${(slots || []).join(', ')}`)
+            .join(' | ');
+          const todaySlots = daySlots[todayDay]?.join(', ') || 'Not available today';
+          const tomorrowSlots = daySlots[tomorrowDay]?.join(', ') || 'Not available tomorrow';
+          return `- **${t.name}** (${t.program}): Today (${todayDay}): ${todaySlots} | Tomorrow (${tomorrowDay}): ${tomorrowSlots} | Weekly: ${scheduleStr}${t.notes ? ` (${t.notes})` : ''}`;
+        }
         const days = Array.isArray(t.weekly_days) ? t.weekly_days.join(', ') : 'Mon-Sat';
         const slots = Array.isArray(t.daily_slots) ? t.daily_slots.join(', ') : '';
         return `- **${t.name}** (${t.program}): Days: ${days} | Demo Slots: ${slots}${t.notes ? ` (${t.notes})` : ''}`;
       });
       parts.push(
-        `### Team & Teacher Demo Availability (Course-Aligned):\n` +
+        `### Team & Teacher Demo Availability (Course-Aligned & Day-Wise, Current IST Time: ${todayDay} ${fmtTime(now)}):\n` +
         `- Match the customer's discussion/course (GOC, GTC, or custom product) to the teacher(s) assigned to that product (or BOTH), and ONLY offer slots from those matching teachers.\n` +
-        `- Offer ONLY upcoming slots within the next 2 days (today or tomorrow) whose time has NOT already passed; if none fit, ask for their preferred future timing.\n` +
+        `- Check the teacher's day-wise timings for Today (${todayDay}) and Tomorrow (${tomorrowDay}). NEVER offer a slot whose time has already passed today.\n` +
+        `- If no matching teacher has an open slot for the customer's requested day/time, or if none of the next 2 days' timings fit the customer, DO NOT invent a slot — output ${HANDOFF_SENTINEL} so our team is asked on Telegram and confirm you are checking with the team.\n` +
         lines.join('\n')
       );
     }
