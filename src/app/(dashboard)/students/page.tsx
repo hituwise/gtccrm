@@ -174,6 +174,9 @@ export default function StudentsPage() {
     name: string;
     tab: "notes" | "payment";
   } | null>(null);
+  const [demoTemplate, setDemoTemplate] = useState<
+    "goc_class_reminder_dbc" | "goc_class_live"
+  >("goc_class_reminder_dbc");
 
   const loadStudents = useCallback(async () => {
     setLoading(true);
@@ -439,10 +442,15 @@ export default function StudentsPage() {
     return `${origin}/d/${token}`;
   }
 
-  async function handleSendDemoWhatsApp(mode: "text" | "template") {
+  async function handleSendDemoWhatsApp(
+    mode: "text" | "template",
+    chosenTemplate: "goc_class_reminder_dbc" | "goc_class_live" = demoTemplate
+  ) {
     if (!demoModalStudent?.contactId || !demoModalStudent.demoJoinToken) return;
     const joinUrl = getJoinUrl(demoModalStudent.demoJoinToken);
     const childName = demoModalStudent.childName || demoModalStudent.title;
+    const dateVal = demoForm.demoDate || "Upcoming";
+    const timeVal = demoForm.demoTime || "5:00 PM";
     setSendingWa(true);
     try {
       const payload =
@@ -452,17 +460,25 @@ export default function StudentsPage() {
               message_type: "text",
               content_text: `Hi ${demoModalStudent.parentName || "Parent"}, ${childName}'s Live Abacus Demo Class is scheduled for ${demoForm.demoDate} at ${demoForm.demoTime}${demoForm.assignedTeacher ? ` with ${demoForm.assignedTeacher}` : ""}.\n\nJoin live here: ${joinUrl}`,
             }
-          : {
-              contact_id: demoModalStudent.contactId,
-              message_type: "template",
-              template_name: "goc_class_live",
-              template_language: "en_US",
-              template_params: [
-                childName,
-                joinUrl,
-                `${demoForm.demoDate} ${demoForm.demoTime}`.trim(),
-              ],
-            };
+          : chosenTemplate === "goc_class_reminder_dbc"
+            ? {
+                contact_id: demoModalStudent.contactId,
+                message_type: "template",
+                template_name: "goc_class_reminder_dbc",
+                template_language: "en_US",
+                template_params: [childName, dateVal, timeVal],
+              }
+            : {
+                contact_id: demoModalStudent.contactId,
+                message_type: "template",
+                template_name: "goc_class_live",
+                template_language: "en_US",
+                template_params: [
+                  childName,
+                  joinUrl,
+                  `${demoForm.demoDate} ${demoForm.demoTime}`.trim(),
+                ],
+              };
 
       const res = await fetch("/api/whatsapp/send", {
         method: "POST",
@@ -476,7 +492,7 @@ export default function StudentsPage() {
       toast.success(
         mode === "text"
           ? "Join link sent in 24h WhatsApp window!"
-          : "Join link sent via goc_class_live template!"
+          : `Sent via ${chosenTemplate} template!`
       );
     } catch (err) {
       toast.error(
@@ -1190,28 +1206,58 @@ export default function StudentsPage() {
                 </Button>
               </div>
 
-              <div className="flex flex-wrap gap-2 pt-1">
-                {isWindow24hOpen(demoModalStudent.lastInboundAt) ? (
+              <div className="space-y-2 pt-1">
+                <div className="space-y-1">
+                  <Label className="text-[11px] text-muted-foreground">
+                    WhatsApp Template
+                  </Label>
+                  <Select
+                    value={demoTemplate}
+                    onValueChange={(v) =>
+                      setDemoTemplate(
+                        v as "goc_class_reminder_dbc" | "goc_class_live"
+                      )
+                    }
+                  >
+                    <SelectTrigger className="h-8 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="goc_class_reminder_dbc">
+                        Booking Confirmation (`goc_class_reminder_dbc`)
+                      </SelectItem>
+                      <SelectItem value="goc_class_live">
+                        Live Class Join Link (`goc_class_live`)
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  {isWindow24hOpen(demoModalStudent.lastInboundAt) ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={sendingWa}
+                      onClick={() => void handleSendDemoWhatsApp("text")}
+                    >
+                      <Send className="mr-1.5 h-3.5 w-3.5" />
+                      Send in 24h Window
+                    </Button>
+                  ) : null}
                   <Button
                     type="button"
                     size="sm"
+                    variant="secondary"
                     disabled={sendingWa}
-                    onClick={() => void handleSendDemoWhatsApp("text")}
+                    onClick={() =>
+                      void handleSendDemoWhatsApp("template", demoTemplate)
+                    }
                   >
                     <Send className="mr-1.5 h-3.5 w-3.5" />
-                    Send in 24h Window
+                    Send `{demoTemplate}`
                   </Button>
-                ) : null}
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="secondary"
-                  disabled={sendingWa}
-                  onClick={() => void handleSendDemoWhatsApp("template")}
-                >
-                  <Send className="mr-1.5 h-3.5 w-3.5" />
-                  Send via `goc_class_live` Template
-                </Button>
+                </div>
               </div>
             </div>
           ) : null}
