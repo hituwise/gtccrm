@@ -519,6 +519,25 @@ export default function StudentsPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-8 text-xs"
+            onClick={() => {
+              const origin =
+                typeof window !== "undefined"
+                  ? window.location.origin
+                  : "https://leadpilot.mhitendra.in";
+              void navigator.clipboard.writeText(`${origin}/join-demo`);
+              toast.success(
+                "Group Join Link copied! Parents just enter Child Name & Phone."
+              );
+            }}
+          >
+            <Copy className="mr-1.5 h-3.5 w-3.5" />
+            Group Join Link
+          </Button>
           <div className="inline-flex rounded-md border border-border p-0.5">
             <button
               type="button"
