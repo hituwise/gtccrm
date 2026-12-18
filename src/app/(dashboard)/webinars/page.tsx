@@ -6,13 +6,16 @@ import { useRouter } from "next/navigation";
 import {
   Calendar,
   Download,
+  IndianRupee,
   MessageSquare,
   RefreshCw,
   Search,
+  StickyNote,
   Users,
   Video,
 } from "lucide-react";
 import { toast } from "sonner";
+import { ContactNotesPaymentDialog } from "@/components/contacts/contact-notes-payment-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -118,6 +121,11 @@ export default function WebinarsPage() {
   const [search, setSearch] = useState("");
   const [savingId, setSavingId] = useState<string | null>(null);
   const [openingChatId, setOpeningChatId] = useState<string | null>(null);
+  const [notesPayModal, setNotesPayModal] = useState<{
+    contactId: string | null;
+    name: string;
+    tab: "notes" | "payment";
+  } | null>(null);
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
 
   const loadData = useCallback(async (tab: SheetTab, eventId?: string) => {
@@ -553,27 +561,63 @@ export default function WebinarsPage() {
                   </td>
 
                   <td className="px-3 py-2.5 text-right align-top">
-                    {row.conversation_id ? (
-                      <Link
-                        href={`/inbox?c=${row.conversation_id}`}
-                        className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium hover:bg-muted"
-                      >
-                        <MessageSquare className="h-3.5 w-3.5 text-emerald-400" />
-                        Inbox
-                      </Link>
-                    ) : row.phone ? (
-                      <button
-                        type="button"
-                        disabled={openingChatId === row.id}
-                        onClick={() => void openInboxChat(row)}
-                        className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium hover:bg-muted disabled:opacity-50"
-                      >
-                        <MessageSquare className="h-3.5 w-3.5 text-emerald-400" />
-                        {openingChatId === row.id ? "Opening..." : "Open Chat"}
-                      </button>
-                    ) : (
-                      <span className="text-xs text-muted-foreground">—</span>
-                    )}
+                    <div className="inline-flex items-center justify-end gap-1.5">
+                      {row.contact_id ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setNotesPayModal({
+                                contactId: row.contact_id,
+                                name: row.name || row.email,
+                                tab: "notes",
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-xs font-medium hover:bg-muted"
+                            title="Inbox Notes"
+                          >
+                            <StickyNote className="h-3.5 w-3.5 text-amber-400" />
+                            Notes
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setNotesPayModal({
+                                contactId: row.contact_id,
+                                name: row.name || row.email,
+                                tab: "payment",
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-xs font-medium hover:bg-muted"
+                            title="Payment Plan & Collection"
+                          >
+                            <IndianRupee className="h-3.5 w-3.5 text-emerald-400" />
+                            Pay
+                          </button>
+                        </>
+                      ) : null}
+                      {row.conversation_id ? (
+                        <Link
+                          href={`/inbox?c=${row.conversation_id}`}
+                          className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium hover:bg-muted"
+                        >
+                          <MessageSquare className="h-3.5 w-3.5 text-emerald-400" />
+                          Inbox
+                        </Link>
+                      ) : row.phone ? (
+                        <button
+                          type="button"
+                          disabled={openingChatId === row.id}
+                          onClick={() => void openInboxChat(row)}
+                          className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium hover:bg-muted disabled:opacity-50"
+                        >
+                          <MessageSquare className="h-3.5 w-3.5 text-emerald-400" />
+                          {openingChatId === row.id ? "Opening..." : "Open Chat"}
+                        </button>
+                      ) : (
+                        <span className="text-xs text-muted-foreground">—</span>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -581,6 +625,17 @@ export default function WebinarsPage() {
           </table>
         )}
       </div>
+
+      <ContactNotesPaymentDialog
+        open={Boolean(notesPayModal)}
+        onOpenChange={(open) => {
+          if (!open) setNotesPayModal(null);
+        }}
+        contactId={notesPayModal?.contactId ?? null}
+        contactName={notesPayModal?.name ?? ""}
+        defaultProgram="GTC"
+        initialTab={notesPayModal?.tab ?? "notes"}
+      />
     </div>
   );
 }

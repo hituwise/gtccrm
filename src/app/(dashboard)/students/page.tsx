@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Copy,
   GraduationCap,
+  IndianRupee,
   Kanban,
   List,
   MessageSquare,
@@ -14,9 +15,11 @@ import {
   RefreshCw,
   Search,
   Send,
+  StickyNote,
   Video,
 } from "lucide-react";
 import { toast } from "sonner";
+import { ContactNotesPaymentDialog } from "@/components/contacts/contact-notes-payment-dialog";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -165,6 +168,12 @@ export default function StudentsPage() {
   });
   const [savingDemo, setSavingDemo] = useState(false);
   const [sendingWa, setSendingWa] = useState(false);
+
+  const [notesPayModal, setNotesPayModal] = useState<{
+    contactId: string | null;
+    name: string;
+    tab: "notes" | "payment";
+  } | null>(null);
 
   const loadStudents = useCallback(async () => {
     setLoading(true);
@@ -803,17 +812,47 @@ export default function StudentsPage() {
                           {s.demoJoinToken ? "Demo Link" : "Book Demo"}
                         </Button>
                         {s.contactId ? (
-                          <Link
-                            href={
-                              s.conversationId
-                                ? `/inbox?c=${s.conversationId}`
-                                : `/inbox?contactId=${s.contactId}`
-                            }
-                            className="inline-flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[11px] font-medium hover:bg-muted"
-                          >
-                            <MessageSquare className="h-3 w-3" />
-                            Chat
-                          </Link>
+                          <>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setNotesPayModal({
+                                  contactId: s.contactId,
+                                  name: s.parentName || s.childName || s.title,
+                                  tab: "notes",
+                                })
+                              }
+                              className="inline-flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[11px] font-medium hover:bg-muted"
+                            >
+                              <StickyNote className="h-3 w-3 text-amber-400" />
+                              Notes
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setNotesPayModal({
+                                  contactId: s.contactId,
+                                  name: s.parentName || s.childName || s.title,
+                                  tab: "payment",
+                                })
+                              }
+                              className="inline-flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[11px] font-medium hover:bg-muted"
+                            >
+                              <IndianRupee className="h-3 w-3 text-emerald-400" />
+                              Pay
+                            </button>
+                            <Link
+                              href={
+                                s.conversationId
+                                  ? `/inbox?c=${s.conversationId}`
+                                  : `/inbox?contactId=${s.contactId}`
+                              }
+                              className="inline-flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[11px] font-medium hover:bg-muted"
+                            >
+                              <MessageSquare className="h-3 w-3" />
+                              Chat
+                            </Link>
+                          </>
                         ) : null}
                       </div>
                     </div>
@@ -991,17 +1030,47 @@ export default function StudentsPage() {
                           {s.demoJoinToken ? "Demo Link" : "Book Demo"}
                         </Button>
                         {s.contactId ? (
-                          <Link
-                            href={
-                              s.conversationId
-                                ? `/inbox?c=${s.conversationId}`
-                                : `/inbox?contactId=${s.contactId}`
-                            }
-                            className="inline-flex h-8 items-center gap-1 rounded-md border border-border px-2.5 text-xs font-medium hover:bg-muted"
-                          >
-                            <MessageSquare className="h-3.5 w-3.5" />
-                            Chat
-                          </Link>
+                          <>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setNotesPayModal({
+                                  contactId: s.contactId,
+                                  name: s.parentName || s.childName || s.title,
+                                  tab: "notes",
+                                })
+                              }
+                              className="inline-flex h-8 items-center gap-1 rounded-md border border-border px-2.5 text-xs font-medium hover:bg-muted"
+                            >
+                              <StickyNote className="h-3.5 w-3.5 text-amber-400" />
+                              Notes
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setNotesPayModal({
+                                  contactId: s.contactId,
+                                  name: s.parentName || s.childName || s.title,
+                                  tab: "payment",
+                                })
+                              }
+                              className="inline-flex h-8 items-center gap-1 rounded-md border border-border px-2.5 text-xs font-medium hover:bg-muted"
+                            >
+                              <IndianRupee className="h-3.5 w-3.5 text-emerald-400" />
+                              Pay
+                            </button>
+                            <Link
+                              href={
+                                s.conversationId
+                                  ? `/inbox?c=${s.conversationId}`
+                                  : `/inbox?contactId=${s.contactId}`
+                              }
+                              className="inline-flex h-8 items-center gap-1 rounded-md border border-border px-2.5 text-xs font-medium hover:bg-muted"
+                            >
+                              <MessageSquare className="h-3.5 w-3.5" />
+                              Chat
+                            </Link>
+                          </>
                         ) : null}
                       </div>
                     </td>
@@ -1148,6 +1217,17 @@ export default function StudentsPage() {
           ) : null}
         </DialogContent>
       </Dialog>
+
+      <ContactNotesPaymentDialog
+        open={Boolean(notesPayModal)}
+        onOpenChange={(open) => {
+          if (!open) setNotesPayModal(null);
+        }}
+        contactId={notesPayModal?.contactId ?? null}
+        contactName={notesPayModal?.name ?? ""}
+        defaultProgram="GOC"
+        initialTab={notesPayModal?.tab ?? "notes"}
+      />
     </div>
   );
 }
