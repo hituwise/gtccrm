@@ -33,7 +33,6 @@ import { ConversationsChart } from '@/components/dashboard/conversations-chart'
 import { PipelineDonut } from '@/components/dashboard/pipeline-donut'
 import { ResponseTimeChart } from '@/components/dashboard/response-time-chart'
 import { ActivityFeed } from '@/components/dashboard/activity-feed'
-import { BillingWalletCard } from '@/components/broadcasts/billing-wallet-card'
 
 import { useTranslations } from 'next-intl'
 
@@ -169,7 +168,12 @@ export default function DashboardPage() {
               title={t('openDealsValue')}
               value={formatCurrency(metrics.openDealsValue, defaultCurrency)}
               icon={DollarSign}
-              subtitle={t('openDeals', { count: metrics.openDealsCount })}
+              subtitle={
+                (metrics.paymentCollectedTotal ?? 0) > 0 ||
+                (metrics.paymentPendingTotal ?? 0) > 0
+                  ? `Collected: ${formatCurrency(metrics.paymentCollectedTotal ?? 0, defaultCurrency)} · Pending: ${formatCurrency(metrics.paymentPendingTotal ?? 0, defaultCurrency)}`
+                  : t('openDeals', { count: metrics.openDealsCount })
+              }
             />
             <MetricCard
               title={t('messagesSentToday')}
@@ -188,9 +192,6 @@ export default function DashboardPage() {
           </>
         )}
       </div>
-
-      {/* Wallet Balance, Add Funds & Meta Daily Limit */}
-      <BillingWalletCard />
 
       {/* Quick actions */}
       <QuickActions />

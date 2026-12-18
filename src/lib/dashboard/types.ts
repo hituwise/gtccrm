@@ -12,6 +12,8 @@ export interface MetricsBundle {
   newContactsToday: MetricDelta
   openDealsValue: number
   openDealsCount: number
+  paymentCollectedTotal?: number
+  paymentPendingTotal?: number
   messagesSentToday: MetricDelta
 }
 

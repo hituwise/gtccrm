@@ -40,6 +40,7 @@ export async function loadMetrics(db: DB): Promise<MetricsBundle> {
     newContactsToday,
     newContactsYesterday,
     openDeals,
+    paymentPlans,
     messagesToday,
     messagesYesterday,
   ] = await Promise.all([
@@ -63,6 +64,10 @@ export async function loadMetrics(db: DB): Promise<MetricsBundle> {
       .lt('created_at', todayStart),
     db.from('deals').select('value, status').eq('status', 'open'),
     db
+      .from('contact_payment_plans')
+      .select('total_amount, paid_amount, status')
+      .neq('status', 'cancelled'),
+    db
       .from('messages')
       .select('id', { count: 'exact', head: true })
       .eq('sender_type', 'agent')
@@ -76,7 +81,20 @@ export async function loadMetrics(db: DB): Promise<MetricsBundle> {
   ])
 
   const openDealsRows = (openDeals.data ?? []) as { value: number | null }[]
-  const openDealsValue = openDealsRows.reduce((sum, d) => sum + (d.value ?? 0), 0)
+  const openDealsValue = openDealsRows.reduce((sum, d) => sum + Number(d.value ?? 0), 0)
+
+  const planRows = (paymentPlans.data ?? []) as {
+    total_amount: number | null
+    paid_amount: number | null
+  }[]
+  const paymentCollectedTotal = planRows.reduce(
+    (sum, p) => sum + Number(p.paid_amount ?? 0),
+    0,
+  )
+  const paymentPendingTotal = planRows.reduce(
+    (sum, p) => sum + Math.max(0, Number(p.total_amount ?? 0) - Number(p.paid_amount ?? 0)),
+    0,
+  )
 
   return {
     activeConversations: {
@@ -92,6 +110,8 @@ export async function loadMetrics(db: DB): Promise<MetricsBundle> {
     },
     openDealsValue,
     openDealsCount: openDealsRows.length,
+    paymentCollectedTotal,
+    paymentPendingTotal,
     messagesSentToday: {
       current: messagesToday.count ?? 0,
       previous: messagesYesterday.count ?? 0,
