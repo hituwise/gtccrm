@@ -403,6 +403,149 @@ export async function POST(request: Request) {
         return NextResponse.json({ ok: true });
       }
 
+      // Daily Group Demo Check-in reply or direct group schedule update
+      const replyToText = msg.reply_to_message?.text || '';
+      const isReplyToDailyCheckin = replyToText.includes('[LeadPilot Daily Demo Check-in');
+      const isDirectDailyDemoMsg =
+        /\b(?:today(?:'s)?|aaj)\b/i.test(trimmedText) &&
+        /\b(?:group\s*demo|demo\s*(?:class|time|timing|schedule))\b/i.test(trimmedText) &&
+        !/\b(?:live\s*reminder|send\s*live)\b/i.test(trimmedText);
+
+      if (isReplyToDailyCheckin || isDirectDailyDemoMsg) {
+        try {
+          void sendTelegramTyping(String(msg.chat.id));
+          const now = new Date();
+          const istDate = new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Asia/Kolkata',
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+          }).format(now);
+          const istDayShort = new Intl.DateTimeFormat('en-US', {
+            timeZone: 'Asia/Kolkata',
+            weekday: 'short',
+          }).format(now);
+
+          const { data: allTeachers } = await db
+            .from('team_teachers')
+            .select('id, name, program, day_slots, daily_slots')
+            .eq('account_id', accountId);
+
+          const teacherNames = (allTeachers ?? []).map((t) => t.name).filter(Boolean);
+          let entries: Array<{ teacherName: string; times: string[] }> = [];
+
+          const aiConfig = await loadAiConfig(db, accountId).catch(() => null);
+          if (aiConfig) {
+            try {
+              const parsed = await generateReply({
+                config: aiConfig,
+                systemPrompt:
+                  `Extract today's group demo schedule from the team's Telegram message. ` +
+                  `Known teachers: ${teacherNames.join(', ') || 'Team'}. ` +
+                  `Note: 1:00-8:59 without AM/PM means PM (e.g. "5" or "5:00" -> "5:00 PM"). ` +
+                  `Return ONLY valid JSON: {"entries": [{"teacherName": string, "times": ["5:00 PM"]}]}`,
+                messages: [{ role: 'user', content: trimmedText }],
+              });
+              const m = parsed.text?.match(/\{[\s\S]*\}/);
+              if (m) {
+                const obj = JSON.parse(m[0]) as {
+                  entries?: Array<{ teacherName?: string; times?: string[] }>;
+                };
+                entries = (obj.entries ?? [])
+                  .filter((e) => Array.isArray(e.times) && e.times.length > 0)
+                  .map((e) => ({
+                    teacherName: (e.teacherName || teacherNames[0] || 'Team').trim(),
+                    times: e.times!.map((t) => t.trim()).filter(Boolean),
+                  }));
+              }
+            } catch {
+              // fallback below
+            }
+          }
+
+          // Regex fallback if AI didn't extract
+          if (entries.length === 0) {
+            const timesFound: string[] = [];
+            const timeRegex = /\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/gi;
+            let tm: RegExpExecArray | null;
+            while ((tm = timeRegex.exec(trimmedText)) !== null) {
+              let h = parseInt(tm[1], 10);
+              const min = tm[2] ? tm[2] : '00';
+              let mer = tm[3]?.toUpperCase();
+              if (!mer && h >= 1 && h <= 8) mer = 'PM';
+              if (!mer && h >= 9 && h <= 11) mer = 'AM';
+              if (mer && h >= 1 && h <= 12) {
+                timesFound.push(`${h}:${min} ${mer}`);
+              }
+            }
+            const matchedTeacher =
+              (allTeachers ?? []).find((t) =>
+                trimmedText.toLowerCase().includes(t.name.toLowerCase().split(' ')[0])
+              )?.name ||
+              teacherNames[0] ||
+              'Team';
+            if (timesFound.length > 0) {
+              entries = [{ teacherName: matchedTeacher, times: timesFound }];
+            }
+          }
+
+          if (entries.length === 0) {
+            await sendTelegramMessage(
+              'Could not find a timing in your reply. Please include the time & teacher, e.g. "5:00 PM with Pinal".',
+              String(msg.chat.id)
+            );
+            return NextResponse.json({ ok: true });
+          }
+
+          const updatedLines: string[] = [];
+          for (const entry of entries) {
+            const targetTeacher = (allTeachers ?? []).find((t) =>
+              t.name.toLowerCase().includes(entry.teacherName.toLowerCase().split(' ')[0])
+            );
+            if (targetTeacher) {
+              const currentDaySlots =
+                targetTeacher.day_slots &&
+                typeof targetTeacher.day_slots === 'object' &&
+                !Array.isArray(targetTeacher.day_slots)
+                  ? ({ ...(targetTeacher.day_slots as Record<string, string[]>) })
+                  : {};
+              currentDaySlots[istDayShort] = entry.times;
+              await db
+                .from('team_teachers')
+                .update({ day_slots: currentDaySlots })
+                .eq('id', targetTeacher.id);
+              updatedLines.push(`• ${targetTeacher.name}: ${entry.times.join(', ')}`);
+            } else {
+              updatedLines.push(`• ${entry.teacherName}: ${entry.times.join(', ')}`);
+            }
+          }
+
+          await db.from('ai_action_logs').insert({
+            account_id: accountId,
+            action: 'DAILY_GROUP_DEMO_SET',
+            source: 'telegram',
+            details: {
+              istDate,
+              istDayShort,
+              entries,
+              rawText: trimmedText,
+            },
+          });
+
+          await sendTelegramMessage(
+            `✅ Recorded Today's Group Demo (${istDayShort}, ${istDate}):\n${updatedLines.join('\n')}\n\nLeadPilot AI will now share these timings with parents.`,
+            String(msg.chat.id)
+          );
+        } catch (err) {
+          console.error('[telegram/webhook] daily demo check-in error:', err);
+          await sendTelegramMessage(
+            'Failed to record today\'s group demo timing.',
+            String(msg.chat.id)
+          );
+        }
+        return NextResponse.json({ ok: true });
+      }
+
       // Time-slot live reminder trigger, e.g. "demo for 5:00 PM today send this live reminder"
       const liveTimeMatch =
         trimmedText.match(/(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i) ||

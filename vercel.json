@@ -7,6 +7,14 @@
     {
       "path": "/api/flows/cron",
       "schedule": "0 1 * * *"
+    },
+    {
+      "path": "/api/cron/daily-demo-checkin?slot=morning",
+      "schedule": "30 4 * * *"
+    },
+    {
+      "path": "/api/cron/daily-demo-checkin?slot=afternoon",
+      "schedule": "30 8 * * *"
     }
   ]
 }
