@@ -194,11 +194,14 @@ export function parseBookingSlot(
     targetMinute = minute;
     isExplicitTime = true;
   } else {
-    // 24-hour match e.g. "14:00", "at 15:30", "17:00"
+    // 24-hour / colon time match e.g. "14:00", "at 15:30", "17:00", "7:30"
     const milMatch = lower.match(/(?:at\s+)?(\d{1,2}):(\d{2})/);
     if (milMatch) {
-      const hour = parseInt(milMatch[1], 10);
+      let hour = parseInt(milMatch[1], 10);
       const minute = parseInt(milMatch[2], 10);
+      if (hour >= 1 && hour <= 8 && !/\bam\b/i.test(lower)) {
+        hour += 12; // Business demo hours: 1:30–8:30 without AM/PM means PM
+      }
       if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
         targetHour = hour;
         targetMinute = minute;

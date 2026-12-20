@@ -12,6 +12,13 @@ import { executeBookAppointment } from '@/lib/ai/actions/calendar-actions';
 import { formatDemoBookingConfirmation } from '@/lib/ai/actions/action-runner';
 import { DEFAULT_PRODUCT_CONFIGS, type ProductKey, type TenantProductConfig } from '@/lib/ai/actions/types';
 import { findActiveBookingForContact } from '@/lib/calendar/booking-coordinator';
+import {
+  applyStageTags,
+  ensureStudentsPipeline,
+  upsertContactCustomFields,
+} from '@/lib/students/sync';
+import { resolveAuditUserId } from '@/lib/api/v1/contacts';
+import { syncContactDealWithPaymentPlan } from '@/lib/payments/sync-deal';
 
 interface TelegramMessage {
   message_id?: number;
@@ -412,6 +419,8 @@ export async function POST(request: Request) {
           const mer = liveTimeMatch[3]?.toLowerCase();
           if (mer === 'pm' && hour < 12) hour += 12;
           if (mer === 'am' && hour === 12) hour = 0;
+          // If no AM/PM specified (e.g. "7:30", "5:00"), assume PM for 1:00-8:59 demo hours
+          if (!mer && hour >= 1 && hour <= 8) hour += 12;
 
           const baseDate = new Date();
           if (/\b(?:tomorrow|kal)\b/i.test(trimmedText)) {
@@ -586,6 +595,259 @@ export async function POST(request: Request) {
             'Failed to send live slot reminders.',
             String(msg.chat.id)
           );
+        }
+        return NextResponse.json({ ok: true });
+      }
+
+      // Teacher attendance log: e.g. "Aarav joined demo at 6:00 pm with Pinal" or "joined demo: Aarav"
+      if (/\b(?:joined\s+(?:the\s+)?demo|demo\s+joined)\b/i.test(trimmedText)) {
+        try {
+          void sendTelegramTyping(String(msg.chat.id));
+          const teacherMatch = trimmedText.match(
+            /\b(?:with|by|teacher)\s+([a-z][a-z\s]{1,25}?)(?=\s+(?:at|on|for|$)|$)/i
+          );
+          const teacherName = teacherMatch?.[1]?.trim() || null;
+
+          let nameQuery = trimmedText
+            .replace(/\b(?:joined\s+(?:the\s+)?demo|demo\s+joined)\b/gi, ' ')
+            .replace(/\b(?:at|on|for)\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b/gi, ' ')
+            .replace(/\b(?:with|by|teacher)\s+[a-z][a-z\s]{1,25}/gi, ' ')
+            .replace(/[:\-–—]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+
+          if (!nameQuery || nameQuery.length < 2) {
+            await sendTelegramMessage(
+              'Please include the child or parent name, e.g. "Aarav joined demo at 6:00 pm with Pinal".',
+              String(msg.chat.id)
+            );
+            return NextResponse.json({ ok: true });
+          }
+
+          const auditUserId = await resolveAuditUserId(db, accountId);
+          const { pipelineId, stages } = await ensureStudentsPipeline(db, accountId, auditUserId);
+          const joinedStage = stages.find((s) => s.name === 'Demo Joined');
+
+          const { data: dealMatches } = await db
+            .from('deals')
+            .select('id, title, contact_id')
+            .eq('account_id', accountId)
+            .eq('pipeline_id', pipelineId)
+            .ilike('title', `%${nameQuery}%`)
+            .order('updated_at', { ascending: false })
+            .limit(3);
+
+          let targetContactId: string | null = dealMatches?.[0]?.contact_id ?? null;
+          let targetDealId: string | null = dealMatches?.[0]?.id ?? null;
+          let displayName: string = dealMatches?.[0]?.title || nameQuery;
+
+          if (!targetContactId) {
+            const { data: contactMatches } = await db
+              .from('contacts')
+              .select('id, name, phone')
+              .eq('account_id', accountId)
+              .or(`name.ilike.%${nameQuery}%,phone.ilike.%${nameQuery}%`)
+              .order('updated_at', { ascending: false })
+              .limit(3);
+            if (contactMatches && contactMatches.length > 0) {
+              targetContactId = contactMatches[0].id;
+              displayName = contactMatches[0].name || contactMatches[0].phone || nameQuery;
+              const { data: d } = await db
+                .from('deals')
+                .select('id')
+                .eq('account_id', accountId)
+                .eq('pipeline_id', pipelineId)
+                .eq('contact_id', targetContactId)
+                .limit(1)
+                .maybeSingle();
+              targetDealId = d?.id ?? null;
+            }
+          }
+
+          if (!targetContactId) {
+            await sendTelegramMessage(
+              `Could not find a student/lead matching "${nameQuery}".`,
+              String(msg.chat.id)
+            );
+            return NextResponse.json({ ok: true });
+          }
+
+          const nowIso = new Date().toISOString();
+          if (targetDealId && joinedStage) {
+            await db
+              .from('deals')
+              .update({ stage_id: joinedStage.id, updated_at: nowIso })
+              .eq('id', targetDealId);
+          }
+
+          await upsertContactCustomFields(db, accountId, targetContactId, {
+            'Demo Joined At': nowIso,
+            'Assigned Teacher': teacherName || undefined,
+            'ERP Status': 'Demo Joined',
+          });
+          await applyStageTags(db, accountId, targetContactId, 'Demo Joined');
+
+          try {
+            await db.from('contact_notes').insert({
+              account_id: accountId,
+              contact_id: targetContactId,
+              created_by: auditUserId,
+              body: `✅ Demo Joined (logged via Telegram${teacherName ? ` — Teacher: ${teacherName}` : ''}): "${trimmedText}"`,
+            });
+          } catch {
+            // best-effort
+          }
+
+          await sendTelegramMessage(
+            `✅ Marked ${displayName} as Demo Joined${teacherName ? ` (Teacher: ${teacherName})` : ''}.`,
+            String(msg.chat.id)
+          );
+        } catch (err) {
+          console.error('[telegram/webhook] demo joined log error:', err);
+          await sendTelegramMessage('Failed to record Demo Joined.', String(msg.chat.id));
+        }
+        return NextResponse.json({ ok: true });
+      }
+
+      // Payment logger: e.g. "payment received from Aarav 5000" or "Aarav paid 4500"
+      const amtMatch = trimmedText.match(/(?:₹|rs\.?|inr)?\s*(\d{3,6})(?:\.\d{1,2})?/i);
+      if (
+        amtMatch &&
+        /\b(?:paid|payment|received|fee|fees|collected)\b/i.test(trimmedText) &&
+        !/\b(?:live|reminder)\b/i.test(trimmedText)
+      ) {
+        try {
+          void sendTelegramTyping(String(msg.chat.id));
+          const amount = Number(amtMatch[1]);
+          let nameQuery = trimmedText
+            .replace(/(?:₹|rs\.?|inr)?\s*\d{3,6}(?:\.\d{1,2})?/gi, ' ')
+            .replace(/\b(?:paid|payment|received|fee|fees|collected|from|by|for|rupees|upi|cash)\b/gi, ' ')
+            .replace(/[:\-–—]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+
+          if (!nameQuery || nameQuery.length < 2 || !(amount > 0)) {
+            await sendTelegramMessage(
+              'Please include both name and amount, e.g. "Aarav paid 5000".',
+              String(msg.chat.id)
+            );
+            return NextResponse.json({ ok: true });
+          }
+
+          const auditUserId = await resolveAuditUserId(db, accountId);
+          const { pipelineId } = await ensureStudentsPipeline(db, accountId, auditUserId);
+
+          const { data: dealMatches } = await db
+            .from('deals')
+            .select('id, title, contact_id')
+            .eq('account_id', accountId)
+            .eq('pipeline_id', pipelineId)
+            .ilike('title', `%${nameQuery}%`)
+            .order('updated_at', { ascending: false })
+            .limit(1);
+
+          let targetContactId: string | null = dealMatches?.[0]?.contact_id ?? null;
+          let displayName: string = dealMatches?.[0]?.title || nameQuery;
+
+          if (!targetContactId) {
+            const { data: contactMatches } = await db
+              .from('contacts')
+              .select('id, name, phone')
+              .eq('account_id', accountId)
+              .or(`name.ilike.%${nameQuery}%,phone.ilike.%${nameQuery}%`)
+              .order('updated_at', { ascending: false })
+              .limit(1);
+            if (contactMatches && contactMatches.length > 0) {
+              targetContactId = contactMatches[0].id;
+              displayName = contactMatches[0].name || contactMatches[0].phone || nameQuery;
+            }
+          }
+
+          if (!targetContactId) {
+            await sendTelegramMessage(
+              `Could not find a student/lead matching "${nameQuery}" for payment of ₹${amount}.`,
+              String(msg.chat.id)
+            );
+            return NextResponse.json({ ok: true });
+          }
+
+          const { data: existingPlan } = await db
+            .from('contact_payment_plans')
+            .select('*')
+            .eq('account_id', accountId)
+            .eq('contact_id', targetContactId)
+            .neq('status', 'cancelled')
+            .order('created_at', { ascending: false })
+            .limit(1)
+            .maybeSingle();
+
+          let planId = existingPlan?.id as string | undefined;
+          let totalAmount = Number(existingPlan?.total_amount ?? amount);
+          let newPaid = Number(existingPlan?.paid_amount ?? 0) + amount;
+          if (newPaid > totalAmount) totalAmount = newPaid;
+          const newStatus = newPaid >= totalAmount ? 'paid' : 'partial';
+
+          if (planId) {
+            await db
+              .from('contact_payment_plans')
+              .update({
+                total_amount: totalAmount,
+                paid_amount: newPaid,
+                status: newStatus,
+                updated_at: new Date().toISOString(),
+              })
+              .eq('id', planId);
+          } else {
+            const { data: createdPlan } = await db
+              .from('contact_payment_plans')
+              .insert({
+                account_id: accountId,
+                contact_id: targetContactId,
+                program: 'GOC',
+                plan_name: 'Telegram Recorded Plan',
+                total_amount: totalAmount,
+                paid_amount: newPaid,
+                status: newStatus,
+                created_by: auditUserId,
+              })
+              .select('id')
+              .single();
+            planId = createdPlan?.id;
+          }
+
+          if (planId) {
+            await db.from('contact_payment_transactions').insert({
+              account_id: accountId,
+              plan_id: planId,
+              contact_id: targetContactId,
+              amount,
+              payment_mode: /\bcash\b/i.test(trimmedText) ? 'Cash' : 'UPI',
+              notes: `Recorded via Telegram: "${trimmedText}"`,
+              recorded_by: auditUserId,
+            });
+          }
+
+          await syncContactDealWithPaymentPlan(db, accountId, targetContactId, auditUserId);
+
+          try {
+            await db.from('contact_notes').insert({
+              account_id: accountId,
+              contact_id: targetContactId,
+              created_by: auditUserId,
+              body: `💰 Payment Received via Telegram: ₹${amount} (Total Paid: ₹${newPaid} / ₹${totalAmount})`,
+            });
+          } catch {
+            // best-effort
+          }
+
+          const balance = Math.max(0, totalAmount - newPaid);
+          await sendTelegramMessage(
+            `💰 Recorded ₹${amount} for ${displayName}\nTotal Paid: ₹${newPaid} / ₹${totalAmount} | Balance: ₹${balance}\nSynced to Package & Dashboard.`,
+            String(msg.chat.id)
+          );
+        } catch (err) {
+          console.error('[telegram/webhook] payment log error:', err);
+          await sendTelegramMessage('Failed to record payment.', String(msg.chat.id));
         }
         return NextResponse.json({ ok: true });
       }
