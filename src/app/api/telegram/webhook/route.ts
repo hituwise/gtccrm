@@ -709,26 +709,82 @@ export async function POST(request: Request) {
         return NextResponse.json({ ok: true });
       }
 
-      // Payment logger: e.g. "payment received from Aarav 5000" or "Aarav paid 4500"
-      const amtMatch = trimmedText.match(/(?:₹|rs\.?|inr)?\s*(\d{3,6})(?:\.\d{1,2})?/i);
-      if (
-        amtMatch &&
-        /\b(?:paid|payment|received|fee|fees|collected)\b/i.test(trimmedText) &&
-        !/\b(?:live|reminder)\b/i.test(trimmedText)
-      ) {
+      // Payment & Plan logger: supports phone numbers, natural Hinglish/English,
+      // plan adjustments (e.g. 4500 -> 9000), and payment collection.
+      const phoneMatch = trimmedText.match(/(?:\+?91[\s-]?)?([6-9]\d{9})\b/);
+      const phoneLast10 = phoneMatch?.[1] ?? null;
+      const textWithoutPhone = phoneMatch
+        ? trimmedText.replace(phoneMatch[0], ' ').replace(/\s+/g, ' ').trim()
+        : trimmedText;
+
+      const amtMatch = textWithoutPhone.match(/(?:₹|rs\.?|inr)?\s*(\d{3,6})(?:\.\d{1,2})?/i);
+      const isPaymentOrPlanMsg =
+        /\b(?:paid|payment|received|fee|fees|collected|plan|package|finalize|allot)\b/i.test(
+          textWithoutPhone
+        ) && !/\b(?:live|reminder)\b/i.test(textWithoutPhone);
+
+      if (isPaymentOrPlanMsg && (amtMatch || phoneLast10)) {
         try {
           void sendTelegramTyping(String(msg.chat.id));
-          const amount = Number(amtMatch[1]);
-          let nameQuery = trimmedText
-            .replace(/(?:₹|rs\.?|inr)?\s*\d{3,6}(?:\.\d{1,2})?/gi, ' ')
-            .replace(/\b(?:paid|payment|received|fee|fees|collected|from|by|for|rupees|upi|cash)\b/gi, ' ')
-            .replace(/[:\-–—]/g, ' ')
-            .replace(/\s+/g, ' ')
-            .trim();
 
-          if (!nameQuery || nameQuery.length < 2 || !(amount > 0)) {
+          // Use AI to parse natural Hinglish/English into structured plan/payment intent
+          let searchName = '';
+          let paidAmount = 0;
+          let newPlanTotal = 0;
+          let newPlanName: string | null = null;
+          let paymentMode = /\bcash\b/i.test(textWithoutPhone) ? 'Cash' : 'UPI';
+
+          const aiConfig = await loadAiConfig(db, accountId).catch(() => null);
+          if (aiConfig) {
+            try {
+              const parsedRes = await generateReply({
+                config: aiConfig,
+                systemPrompt:
+                  'Extract payment/plan update intent from a CRM team Telegram message (Hindi/Hinglish/English). ' +
+                  'Return ONLY valid JSON with keys: ' +
+                  '{"searchName": string|null, "paidAmount": number, "newPlanTotal": number, "newPlanName": string|null, "paymentMode": "UPI"|"Cash"}. ' +
+                  'Rules: If the team says payment was NOT received yet and only the plan changed (e.g. "pehle 4500 tha, payment nahi aaya, ab 9000 personal plan diya"), set paidAmount=0 and newPlanTotal=9000. ' +
+                  'If they say payment was received (e.g. "paid 5000" or "received 9000"), set paidAmount to that amount.',
+                messages: [{ role: 'user', content: textWithoutPhone }],
+              });
+              const jsonMatch = parsedRes.text?.match(/\{[\s\S]*\}/);
+              if (jsonMatch) {
+                const parsed = JSON.parse(jsonMatch[0]) as {
+                  searchName?: string | null;
+                  paidAmount?: number;
+                  newPlanTotal?: number;
+                  newPlanName?: string | null;
+                  paymentMode?: string;
+                };
+                searchName = (parsed.searchName || '').trim();
+                paidAmount = Number(parsed.paidAmount || 0);
+                newPlanTotal = Number(parsed.newPlanTotal || 0);
+                newPlanName = parsed.newPlanName?.trim() || null;
+                if (parsed.paymentMode === 'Cash') paymentMode = 'Cash';
+              }
+            } catch {
+              // Fall back to regex below
+            }
+          }
+
+          if (!searchName && !phoneLast10) {
+            searchName = textWithoutPhone
+              .replace(/(?:₹|rs\.?|inr)?\s*\d{3,6}(?:\.\d{1,2})?/gi, ' ')
+              .replace(
+                /\b(?:paid|payment|received|fee|fees|collected|from|by|for|rupees|upi|cash|plan|package|finalize|allot|contact|number|is|student|parents|ka|ki|ke|ko|ne|se|hai|tha|the|ab|mein|me|record|karo|bhai)\b/gi,
+                ' '
+              )
+              .replace(/[:\-–—.,]/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim();
+          }
+          if (paidAmount <= 0 && newPlanTotal <= 0 && amtMatch) {
+            paidAmount = Number(amtMatch[1]);
+          }
+
+          if (!phoneLast10 && (!searchName || searchName.length < 2)) {
             await sendTelegramMessage(
-              'Please include both name and amount, e.g. "Aarav paid 5000".',
+              'Please share the student/parent name or 10-digit phone number along with the plan/payment amount (e.g. "7756030719 plan 9000" or "Mamta paid 4500").',
               String(msg.chat.id)
             );
             return NextResponse.json({ ok: true });
@@ -737,39 +793,97 @@ export async function POST(request: Request) {
           const auditUserId = await resolveAuditUserId(db, accountId);
           const { pipelineId } = await ensureStudentsPipeline(db, accountId, auditUserId);
 
-          const { data: dealMatches } = await db
-            .from('deals')
-            .select('id, title, contact_id')
-            .eq('account_id', accountId)
-            .eq('pipeline_id', pipelineId)
-            .ilike('title', `%${nameQuery}%`)
-            .order('updated_at', { ascending: false })
-            .limit(1);
+          type Candidate = { contactId: string; label: string; phone: string };
+          const candidates = new Map<string, Candidate>();
 
-          let targetContactId: string | null = dealMatches?.[0]?.contact_id ?? null;
-          let displayName: string = dealMatches?.[0]?.title || nameQuery;
-
-          if (!targetContactId) {
-            const { data: contactMatches } = await db
+          if (phoneLast10) {
+            const { data: phoneHits } = await db
               .from('contacts')
               .select('id, name, phone')
               .eq('account_id', accountId)
-              .or(`name.ilike.%${nameQuery}%,phone.ilike.%${nameQuery}%`)
-              .order('updated_at', { ascending: false })
-              .limit(1);
-            if (contactMatches && contactMatches.length > 0) {
-              targetContactId = contactMatches[0].id;
-              displayName = contactMatches[0].name || contactMatches[0].phone || nameQuery;
+              .ilike('phone', `%${phoneLast10}%`)
+              .limit(5);
+            for (const c of phoneHits ?? []) {
+              candidates.set(c.id, {
+                contactId: c.id,
+                label: c.name || c.phone || phoneLast10,
+                phone: c.phone || '',
+              });
             }
           }
 
-          if (!targetContactId) {
+          if (candidates.size === 0 && searchName.length >= 2) {
+            const [{ data: dealHits }, { data: contactHits }, { data: cfHits }] =
+              await Promise.all([
+                db
+                  .from('deals')
+                  .select('contact_id, title')
+                  .eq('account_id', accountId)
+                  .eq('pipeline_id', pipelineId)
+                  .ilike('title', `%${searchName}%`)
+                  .limit(5),
+                db
+                  .from('contacts')
+                  .select('id, name, phone')
+                  .eq('account_id', accountId)
+                  .ilike('name', `%${searchName}%`)
+                  .limit(5),
+                db
+                  .from('contact_custom_values')
+                  .select('contact_id, value, custom_fields!inner(field_name)')
+                  .ilike('value', `%${searchName}%`)
+                  .limit(5),
+              ]);
+
+            const idsToLoad = new Set<string>();
+            for (const d of dealHits ?? []) if (d.contact_id) idsToLoad.add(d.contact_id);
+            for (const c of contactHits ?? []) idsToLoad.add(c.id);
+            for (const cf of cfHits ?? []) if (cf.contact_id) idsToLoad.add(cf.contact_id);
+
+            if (idsToLoad.size > 0) {
+              const { data: loadedContacts } = await db
+                .from('contacts')
+                .select('id, name, phone')
+                .eq('account_id', accountId)
+                .in('id', Array.from(idsToLoad));
+              const dealTitleByContact = new Map(
+                (dealHits ?? []).map((d) => [d.contact_id, d.title])
+              );
+              for (const c of loadedContacts ?? []) {
+                const childTitle = dealTitleByContact.get(c.id);
+                candidates.set(c.id, {
+                  contactId: c.id,
+                  label: childTitle && childTitle !== c.name ? `${childTitle} (Parent: ${c.name || 'N/A'})` : c.name || c.phone || searchName,
+                  phone: c.phone || '',
+                });
+              }
+            }
+          }
+
+          if (candidates.size === 0) {
             await sendTelegramMessage(
-              `Could not find a student/lead matching "${nameQuery}" for payment of ₹${amount}.`,
+              `Could not find any student/lead matching ${phoneLast10 || `"${searchName}"`}. Please share their 10-digit WhatsApp number.`,
               String(msg.chat.id)
             );
             return NextResponse.json({ ok: true });
           }
+
+          // If multiple candidates matched a name (without an exact phone number), ask which one!
+          if (candidates.size > 1 && !phoneLast10) {
+            const list = Array.from(candidates.values())
+              .slice(0, 5)
+              .map((c, idx) => `${idx + 1}. ${c.label} (${c.phone || 'no phone'})`)
+              .join('\n');
+            await sendTelegramMessage(
+              `Found multiple matches for "${searchName}". Please reply with their 10-digit phone number to confirm:\n${list}`,
+              String(msg.chat.id)
+            );
+            return NextResponse.json({ ok: true });
+          }
+
+          const picked = Array.from(candidates.values())[0];
+          const targetContactId = picked.contactId;
+          const displayName = picked.label;
 
           const { data: existingPlan } = await db
             .from('contact_payment_plans')
@@ -782,15 +896,24 @@ export async function POST(request: Request) {
             .maybeSingle();
 
           let planId = existingPlan?.id as string | undefined;
-          let totalAmount = Number(existingPlan?.total_amount ?? amount);
-          let newPaid = Number(existingPlan?.paid_amount ?? 0) + amount;
+          let totalAmount =
+            newPlanTotal > 0
+              ? newPlanTotal
+              : Number(existingPlan?.total_amount ?? paidAmount);
+          const newPaid = Number(existingPlan?.paid_amount ?? 0) + Math.max(0, paidAmount);
           if (newPaid > totalAmount) totalAmount = newPaid;
-          const newStatus = newPaid >= totalAmount ? 'paid' : 'partial';
+          const newStatus =
+            totalAmount > 0 && newPaid >= totalAmount
+              ? 'paid'
+              : newPaid > 0
+                ? 'partial'
+                : 'pending';
 
           if (planId) {
             await db
               .from('contact_payment_plans')
               .update({
+                ...(newPlanName ? { plan_name: newPlanName } : {}),
                 total_amount: totalAmount,
                 paid_amount: newPaid,
                 status: newStatus,
@@ -804,7 +927,7 @@ export async function POST(request: Request) {
                 account_id: accountId,
                 contact_id: targetContactId,
                 program: 'GOC',
-                plan_name: 'Telegram Recorded Plan',
+                plan_name: newPlanName || 'Standard Plan',
                 total_amount: totalAmount,
                 paid_amount: newPaid,
                 status: newStatus,
@@ -815,13 +938,13 @@ export async function POST(request: Request) {
             planId = createdPlan?.id;
           }
 
-          if (planId) {
+          if (planId && paidAmount > 0) {
             await db.from('contact_payment_transactions').insert({
               account_id: accountId,
               plan_id: planId,
               contact_id: targetContactId,
-              amount,
-              payment_mode: /\bcash\b/i.test(trimmedText) ? 'Cash' : 'UPI',
+              amount: paidAmount,
+              payment_mode: paymentMode,
               notes: `Recorded via Telegram: "${trimmedText}"`,
               recorded_by: auditUserId,
             });
@@ -834,20 +957,28 @@ export async function POST(request: Request) {
               account_id: accountId,
               contact_id: targetContactId,
               created_by: auditUserId,
-              body: `💰 Payment Received via Telegram: ₹${amount} (Total Paid: ₹${newPaid} / ₹${totalAmount})`,
+              body:
+                paidAmount > 0
+                  ? `💰 Payment Received via Telegram: ₹${paidAmount} (Total Paid: ₹${newPaid} / ₹${totalAmount})`
+                  : `📋 Plan Updated via Telegram: ₹${totalAmount}${newPlanName ? ` (${newPlanName})` : ''} (Paid: ₹${newPaid})`,
             });
           } catch {
             // best-effort
           }
 
           const balance = Math.max(0, totalAmount - newPaid);
+          const summaryLine =
+            paidAmount > 0
+              ? `💰 Recorded ₹${paidAmount} for ${displayName} (${picked.phone})`
+              : `📋 Updated Plan for ${displayName} (${picked.phone}) to ₹${totalAmount}${newPlanName ? ` (${newPlanName})` : ''}`;
+
           await sendTelegramMessage(
-            `💰 Recorded ₹${amount} for ${displayName}\nTotal Paid: ₹${newPaid} / ₹${totalAmount} | Balance: ₹${balance}\nSynced to Package & Dashboard.`,
+            `${summaryLine}\nPaid: ₹${newPaid} / ₹${totalAmount} | Balance: ₹${balance} (${newStatus})\nSynced to Package & Dashboard.`,
             String(msg.chat.id)
           );
         } catch (err) {
           console.error('[telegram/webhook] payment log error:', err);
-          await sendTelegramMessage('Failed to record payment.', String(msg.chat.id));
+          await sendTelegramMessage('Failed to record payment/plan update.', String(msg.chat.id));
         }
         return NextResponse.json({ ok: true });
       }
