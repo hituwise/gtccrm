@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 import {
@@ -382,4 +383,290 @@ export async function ensureStudentForInterestTag(
     status: 'open',
     notes: `Auto-added from WhatsApp tag: ${tagName}`,
   });
+}
+
+function formatIsoToDateAndTime(isoStr: string, timezone: string = 'Asia/Kolkata'): {
+  demoDate: string;
+  demoTime: string;
+} {
+  const d = new Date(isoStr);
+  const dateParts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(d); // YYYY-MM-DD
+  const timePart = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  }).format(d); // e.g. "5:00 PM"
+  return { demoDate: dateParts, demoTime: timePart };
+}
+
+function parseDateAndTimeToIso(
+  demoDate: string,
+  demoTime: string
+): { startTime: string; endTime: string } | null {
+  const dateMatch = demoDate.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!dateMatch) return null;
+
+  let hour = 11;
+  let minute = 0;
+  const ampm = demoTime.trim().match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)$/i);
+  const mil = demoTime.trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (ampm) {
+    hour = parseInt(ampm[1], 10);
+    minute = ampm[2] ? parseInt(ampm[2], 10) : 0;
+    const mer = ampm[3].toLowerCase();
+    if (mer === 'pm' && hour < 12) hour += 12;
+    if (mer === 'am' && hour === 12) hour = 0;
+  } else if (mil) {
+    hour = parseInt(mil[1], 10);
+    minute = parseInt(mil[2], 10);
+  } else {
+    return null;
+  }
+
+  const hStr = String(hour).padStart(2, '0');
+  const mStr = String(minute).padStart(2, '0');
+  const start = new Date(`${dateMatch[1]}-${dateMatch[2]}-${dateMatch[3]}T${hStr}:${mStr}:00+05:30`);
+  if (isNaN(start.getTime())) return null;
+  const end = new Date(start.getTime() + 45 * 60 * 1000);
+  return { startTime: start.toISOString(), endTime: end.toISOString() };
+}
+
+/**
+ * Syncs an AI/Calendar ABACUS_KIDS booking into the Students pipeline,
+ * custom fields (Demo Date, Demo Time, Demo Join Token, Assigned Teacher),
+ * and stage tags so Students tab and Inbox/Front-end stay 100% aligned.
+ */
+export async function syncCalendarBookingToStudent(args: {
+  db: SupabaseClient;
+  accountId: string;
+  contactId: string;
+  startTimeIso: string;
+  timezone?: string;
+  assignedTeacher?: string | null;
+  childName?: string | null;
+  childAge?: string | number | null;
+  demoZoomUrl?: string | null;
+}): Promise<void> {
+  const {
+    db,
+    accountId,
+    contactId,
+    startTimeIso,
+    timezone = 'Asia/Kolkata',
+    assignedTeacher,
+    childName,
+    childAge,
+    demoZoomUrl,
+  } = args;
+
+  const auditUserId = await resolveAuditUserId(db, accountId);
+  const { pipelineId, stages } = await ensureStudentsPipeline(db, accountId, auditUserId);
+  const demoBookedStage = stages.find((s) => s.name === 'Demo Booked') || stages[0];
+  if (!demoBookedStage) return;
+
+  const { demoDate, demoTime } = formatIsoToDateAndTime(startTimeIso, timezone);
+
+  // Check if contact already has a Demo Join Token
+  const { data: customVals } = await db
+    .from('contact_custom_values')
+    .select('value, custom_fields(field_name)')
+    .eq('contact_id', contactId);
+
+  let existingToken: string | undefined;
+  let existingChildName: string | undefined;
+  for (const row of (customVals ?? []) as Array<{
+    value: string;
+    custom_fields: { field_name?: string } | Array<{ field_name?: string }> | null;
+  }>) {
+    const cf = Array.isArray(row.custom_fields) ? row.custom_fields[0] : row.custom_fields;
+    const fname = cf?.field_name?.trim().toLowerCase();
+    if (fname === 'demo join token' && row.value) existingToken = row.value.trim();
+    if (fname === 'child name' && row.value) existingChildName = row.value.trim();
+  }
+
+  const demoJoinToken = existingToken || randomBytes(6).toString('hex');
+
+  const { data: existingDeal } = await db
+    .from('deals')
+    .select('id, stage_id')
+    .eq('account_id', accountId)
+    .eq('pipeline_id', pipelineId)
+    .eq('contact_id', contactId)
+    .limit(1)
+    .maybeSingle();
+
+  const { data: contact } = await db
+    .from('contacts')
+    .select('name, phone')
+    .eq('id', contactId)
+    .maybeSingle();
+
+  if (existingDeal?.id) {
+    const currentStage = stages.find((s) => s.id === existingDeal.stage_id)?.name;
+    const shouldMoveToBooked =
+      !currentStage ||
+      currentStage === 'New Lead' ||
+      currentStage === 'Demo Not Joined';
+    await db
+      .from('deals')
+      .update({
+        ...(shouldMoveToBooked ? { stage_id: demoBookedStage.id } : {}),
+        ...(childName?.trim() ? { title: childName.trim() } : {}),
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', existingDeal.id);
+  } else {
+    await db.from('deals').insert({
+      account_id: accountId,
+      user_id: auditUserId,
+      pipeline_id: pipelineId,
+      stage_id: demoBookedStage.id,
+      contact_id: contactId,
+      title:
+        childName?.trim() ||
+        existingChildName ||
+        (contact?.name as string) ||
+        (contact?.phone as string) ||
+        'Student Lead',
+      value: 0,
+      currency: 'INR',
+      status: 'open',
+      notes: `Synced from AI/Calendar booking (${demoDate} ${demoTime})`,
+    });
+  }
+
+  await upsertContactCustomFields(db, accountId, contactId, {
+    'Child Name': childName?.trim() || undefined,
+    'Child Age': childAge != null ? String(childAge) : undefined,
+    'Demo Date': demoDate,
+    'Demo Time': demoTime,
+    'Assigned Teacher': assignedTeacher?.trim() || undefined,
+    'Demo Zoom URL': demoZoomUrl?.trim() || undefined,
+    'Demo Join Token': demoJoinToken,
+    'ERP Status': 'Demo Booked',
+  });
+
+  await applyStageTags(db, accountId, contactId, 'Demo Booked');
+}
+
+/**
+ * Syncs a Students-tab demo booking or slot edit into calendar_bookings
+ * and Inbox contact_notes so front-end, calendar, and Students tab stay aligned.
+ */
+export async function syncStudentBookingToCalendar(args: {
+  db: SupabaseClient;
+  accountId: string;
+  userId: string;
+  contactId: string;
+  demoDate: string;
+  demoTime: string;
+  assignedTeacher?: string | null;
+  demoJoinToken?: string | null;
+  demoZoomUrl?: string | null;
+}): Promise<void> {
+  const {
+    db,
+    accountId,
+    userId,
+    contactId,
+    demoDate,
+    demoTime,
+    assignedTeacher,
+    demoJoinToken,
+    demoZoomUrl,
+  } = args;
+
+  const parsed = parseDateAndTimeToIso(demoDate, demoTime);
+  if (!parsed) return;
+
+  const { data: contact } = await db
+    .from('contacts')
+    .select('id, name, phone, email')
+    .eq('id', contactId)
+    .maybeSingle();
+
+  const { data: conv } = await db
+    .from('conversations')
+    .select('id')
+    .eq('account_id', accountId)
+    .eq('contact_id', contactId)
+    .order('updated_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  const meetLink =
+    demoZoomUrl?.trim() ||
+    (demoJoinToken ? `https://leadpilot.mhitendra.in/d/${demoJoinToken}` : 'https://leadpilot.mhitendra.in/join-demo');
+
+  const { data: existingBooking } = await db
+    .from('calendar_bookings')
+    .select('id, metadata')
+    .eq('account_id', accountId)
+    .eq('contact_id', contactId)
+    .eq('status', 'confirmed')
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  const mergedMeta = {
+    ...((existingBooking?.metadata as Record<string, unknown>) || {}),
+    product_service_id: 'ABACUS_KIDS',
+    meeting_mode: 'ZOOM',
+    assigned_teacher: assignedTeacher || null,
+    demo_join_token: demoJoinToken || null,
+    synced_from_students_tab: true,
+  };
+
+  if (existingBooking?.id) {
+    await db
+      .from('calendar_bookings')
+      .update({
+        start_time: parsed.startTime,
+        end_time: parsed.endTime,
+        meet_link: meetLink,
+        metadata: mergedMeta,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', existingBooking.id);
+  } else {
+    await db.from('calendar_bookings').insert({
+      account_id: accountId,
+      contact_id: contactId,
+      conversation_id: conv?.id || null,
+      created_by: userId,
+      booked_by: 'agent',
+      title: `${contact?.name || contact?.phone || 'Student'} - Abacus Demo`,
+      description: `Synced from Students tab.\nTeacher: ${assignedTeacher || 'Team'}\nJoin: ${meetLink}`,
+      attendee_email: contact?.email || null,
+      attendee_name: contact?.name || null,
+      attendee_phone: contact?.phone || null,
+      start_time: parsed.startTime,
+      end_time: parsed.endTime,
+      timezone: 'Asia/Kolkata',
+      meet_link: meetLink,
+      status: 'confirmed',
+      product_service_id: 'ABACUS_KIDS',
+      meeting_mode: 'ZOOM',
+      metadata: mergedMeta,
+    });
+  }
+
+  // Sync a note into Inbox contact_notes so Main/Inbox tab reflects the Students booking
+  try {
+    await db.from('contact_notes').insert({
+      account_id: accountId,
+      contact_id: contactId,
+      conversation_id: conv?.id || null,
+      created_by: userId,
+      body: `📅 Demo Scheduled (Students Tab): ${demoDate} at ${demoTime}${assignedTeacher ? ` with ${assignedTeacher}` : ''}\n🔗 ${meetLink}`,
+    });
+  } catch {
+    // best-effort
+  }
 }

@@ -6,6 +6,7 @@ import { ingestDocument, retrieveKnowledge } from '@/lib/ai/knowledge';
 import { buildTenantAiSystemPrompt } from '@/lib/ai/tenant-prompt-builder';
 import { sendTelegramMessage, sendTelegramTyping } from '@/lib/telegram/notify';
 import { engineSendText } from '@/lib/flows/meta-send';
+import { sendMessageToConversation } from '@/lib/whatsapp/send-message';
 import { getPersistedConversationState, persistConversationState } from '@/lib/ai/conversation-state';
 import { executeBookAppointment } from '@/lib/ai/actions/calendar-actions';
 import { formatDemoBookingConfirmation } from '@/lib/ai/actions/action-runner';
@@ -392,6 +393,200 @@ export async function POST(request: Request) {
       if (/^\/(today|leads|bookings)$/i.test(trimmedText)) {
         const summary = await buildTodayLeadPilotSummary(db, accountId);
         await sendTelegramMessage(summary, String(msg.chat.id));
+        return NextResponse.json({ ok: true });
+      }
+
+      // Time-slot live reminder trigger, e.g. "demo for 5:00 PM today send this live reminder"
+      const liveTimeMatch =
+        trimmedText.match(/(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i) ||
+        trimmedText.match(/\b(\d{1,2}):(\d{2})\b/);
+      if (
+        liveTimeMatch &&
+        /\b(?:live|reminder|goc_class_live|class live|demo live)\b/i.test(trimmedText) &&
+        /\b(?:send|trigger|broadcast|live|reminder)\b/i.test(trimmedText)
+      ) {
+        try {
+          void sendTelegramTyping(String(msg.chat.id));
+          let hour = parseInt(liveTimeMatch[1], 10);
+          const minute = liveTimeMatch[2] ? parseInt(liveTimeMatch[2], 10) : 0;
+          const mer = liveTimeMatch[3]?.toLowerCase();
+          if (mer === 'pm' && hour < 12) hour += 12;
+          if (mer === 'am' && hour === 12) hour = 0;
+
+          const baseDate = new Date();
+          if (/\b(?:tomorrow|kal)\b/i.test(trimmedText)) {
+            baseDate.setUTCDate(baseDate.getUTCDate() + 1);
+          }
+          const istDateStr = new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Asia/Kolkata',
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+          }).format(baseDate);
+
+          const hStr = String(hour).padStart(2, '0');
+          const mStr = String(minute).padStart(2, '0');
+          const targetStart = new Date(`${istDateStr}T${hStr}:${mStr}:00+05:30`);
+          const windowStart = new Date(targetStart.getTime() - 25 * 60 * 1000).toISOString();
+          const windowEnd = new Date(targetStart.getTime() + 25 * 60 * 1000).toISOString();
+          const formattedTime = new Intl.DateTimeFormat('en-US', {
+            timeZone: 'Asia/Kolkata',
+            hour: 'numeric',
+            minute: '2-digit',
+            hour12: true,
+          }).format(targetStart);
+
+          // 1. Find matching calendar_bookings in that IST time window
+          const { data: slotBookings } = await db
+            .from('calendar_bookings')
+            .select('contact_id, conversation_id, start_time, meet_link')
+            .eq('account_id', accountId)
+            .eq('status', 'confirmed')
+            .gte('start_time', windowStart)
+            .lte('start_time', windowEnd);
+
+          const contactIds = new Set<string>();
+          const convByContact = new Map<string, string>();
+          for (const b of slotBookings ?? []) {
+            if (b.contact_id) {
+              contactIds.add(b.contact_id);
+              if (b.conversation_id) convByContact.set(b.contact_id, b.conversation_id);
+            }
+          }
+
+          // 2. Also check Students pipeline custom fields (Demo Date == istDateStr & Demo Time == formattedTime)
+          const { data: dateVals } = await db
+            .from('contact_custom_values')
+            .select('contact_id, value, custom_fields!inner(field_name)')
+            .eq('value', istDateStr);
+
+          const dateMatchContacts = new Set<string>();
+          for (const r of (dateVals ?? []) as Array<{
+            contact_id: string;
+            custom_fields: { field_name?: string } | Array<{ field_name?: string }>;
+          }>) {
+            const cf = Array.isArray(r.custom_fields) ? r.custom_fields[0] : r.custom_fields;
+            if (cf?.field_name?.toLowerCase() === 'demo date') {
+              dateMatchContacts.add(r.contact_id);
+            }
+          }
+
+          if (dateMatchContacts.size > 0) {
+            const { data: timeVals } = await db
+              .from('contact_custom_values')
+              .select('contact_id, value, custom_fields!inner(field_name)')
+              .in('contact_id', Array.from(dateMatchContacts));
+
+            const normTarget = formattedTime.replace(/\s+/g, '').toLowerCase();
+            const norm24 = `${hStr}:${mStr}`;
+            for (const r of (timeVals ?? []) as Array<{
+              contact_id: string;
+              value: string;
+              custom_fields: { field_name?: string } | Array<{ field_name?: string }>;
+            }>) {
+              const cf = Array.isArray(r.custom_fields) ? r.custom_fields[0] : r.custom_fields;
+              if (cf?.field_name?.toLowerCase() === 'demo time' && r.value) {
+                const vNorm = r.value.replace(/\s+/g, '').toLowerCase();
+                if (vNorm === normTarget || vNorm.startsWith(norm24)) {
+                  contactIds.add(r.contact_id);
+                }
+              }
+            }
+          }
+
+          if (contactIds.size === 0) {
+            await sendTelegramMessage(
+              `No confirmed demo students found for ${istDateStr} at ${formattedTime} IST.`,
+              String(msg.chat.id)
+            );
+            return NextResponse.json({ ok: true });
+          }
+
+          const sentList: string[] = [];
+          const skippedList: string[] = [];
+
+          for (const cid of contactIds) {
+            const [{ data: contact }, { data: cvals }, { data: ctags }] = await Promise.all([
+              db.from('contacts').select('id, name, phone').eq('id', cid).maybeSingle(),
+              db
+                .from('contact_custom_values')
+                .select('value, custom_fields(field_name)')
+                .eq('contact_id', cid),
+              db
+                .from('contact_tags')
+                .select('tags(name)')
+                .eq('contact_id', cid),
+            ]);
+
+            const tagNames = extractTagNames(ctags);
+            if (tagNames.some((t) => t.toLowerCase() === 'goc_enrolled')) {
+              skippedList.push(`${contact?.name || cid} (already enrolled)`);
+              continue;
+            }
+
+            let childName = contact?.name || 'Student';
+            let joinToken = '';
+            for (const row of (cvals ?? []) as Array<{
+              value: string;
+              custom_fields: { field_name?: string } | Array<{ field_name?: string }> | null;
+            }>) {
+              const cf = Array.isArray(row.custom_fields) ? row.custom_fields[0] : row.custom_fields;
+              const fname = cf?.field_name?.trim().toLowerCase();
+              if (fname === 'child name' && row.value) childName = row.value.trim();
+              if (fname === 'demo join token' && row.value) joinToken = row.value.trim();
+            }
+
+            let convId = convByContact.get(cid);
+            if (!convId) {
+              const { data: latestConv } = await db
+                .from('conversations')
+                .select('id')
+                .eq('account_id', accountId)
+                .eq('contact_id', cid)
+                .order('updated_at', { ascending: false })
+                .limit(1)
+                .maybeSingle();
+              convId = latestConv?.id;
+            }
+            if (!convId) {
+              skippedList.push(`${childName} (no conversation)`);
+              continue;
+            }
+
+            const joinUrl = joinToken
+              ? `https://leadpilot.mhitendra.in/d/${joinToken}`
+              : 'https://leadpilot.mhitendra.in/join-demo';
+
+            try {
+              await sendMessageToConversation(db, accountId, {
+                conversationId: convId,
+                messageType: 'template',
+                templateName: 'goc_class_live',
+                templateLanguage: 'en_US',
+                templateParams: [childName, joinUrl, `${istDateStr} ${formattedTime}`],
+              });
+              sentList.push(`• ${childName} (${contact?.phone || 'no phone'}) → ${joinUrl}`);
+            } catch (sendErr) {
+              const reason = sendErr instanceof Error ? sendErr.message : 'send failed';
+              skippedList.push(`${childName} (${reason})`);
+            }
+          }
+
+          const report = [
+            `Live Reminder Dispatched (${istDateStr} ${formattedTime} IST) via goc_class_live:`,
+            `Sent (${sentList.length}):`,
+            ...(sentList.length > 0 ? sentList : ['• None']),
+            ...(skippedList.length > 0 ? ['', `Skipped (${skippedList.length}):`, ...skippedList.map((s) => `• ${s}`)] : []),
+          ].join('\n');
+
+          await sendTelegramMessage(report, String(msg.chat.id));
+        } catch (err) {
+          console.error('[telegram/webhook] live slot reminder error:', err);
+          await sendTelegramMessage(
+            'Failed to send live slot reminders.',
+            String(msg.chat.id)
+          );
+        }
         return NextResponse.json({ ok: true });
       }
 

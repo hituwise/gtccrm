@@ -141,9 +141,10 @@ export async function buildTenantAiSystemPrompt(
       });
       parts.push(
         `### Team & Teacher Demo Availability (Course-Aligned & Day-Wise, Current IST Time: ${todayDay} ${fmtTime(now)}):\n` +
-        `- Match the customer's discussion/course (GOC, GTC, or custom product) to the teacher(s) assigned to that product (or BOTH), and ONLY offer slots from those matching teachers.\n` +
+        `- Match the customer's discussion/course (GOC, GTC, or custom product) to the teacher(s) assigned to that product (or BOTH), and share the matching teacher/batch timings first.\n` +
         `- Check the teacher's day-wise timings for Today (${todayDay}) and Tomorrow (${tomorrowDay}). NEVER offer a slot whose time has already passed today.\n` +
-        `- If no matching teacher has an open slot for the customer's requested day/time, or if none of the next 2 days' timings fit the customer, DO NOT invent a slot — output ${HANDOFF_SENTINEL} so our team is asked on Telegram and confirm you are checking with the team.\n` +
+        `- Always also let the parent/lead know: if these batch timings don't suit them, they can share their own convenient day and time for a **personal 1-to-1 demo**, and we will arrange it.\n` +
+        `- If the customer asks for a custom 1-to-1 time outside the listed teacher timings, confirm you are checking with the team and output ${HANDOFF_SENTINEL} so our team can approve/assign a teacher on Telegram. NEVER invent a fake slot.\n` +
         lines.join('\n')
       );
     }

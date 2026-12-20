@@ -455,14 +455,24 @@ export async function runAiActionPipeline(
     didAssistantOfferCallOrDemo(lastAssistantMsg) ||
     didAssistantAskForSlot(lastAssistantMsg);
 
+  const currentHasDateOrTime =
+    hasDateSpecified(inboundText) || hasTimeSpecified(inboundText);
+
   const isRescheduleScenario =
     Boolean(activeBooking) &&
     !(isCannotAttendOrCancel && !hasExplicitBookingIntent) &&
-    Boolean(intents.isSlotCheckOrReschedule || intents.hasOnlyTime || (intents.hasBothDateAndTime && activeBooking));
+    currentHasDateOrTime &&
+    Boolean(
+      intents.isSlotCheckOrReschedule ||
+      hasTimeSpecified(inboundText) ||
+      (hasDateSpecified(inboundText) && hasTimeSpecified(inboundText)) ||
+      /\b(?:reschedule|change|move|shift|another|other|instead|postpone)\b/i.test(inboundText)
+    );
 
   const isBookingScenario =
     !isRescheduleScenario &&
     !(isCannotAttendOrCancel && !hasExplicitBookingIntent) &&
+    (!activeBooking || currentHasDateOrTime) &&
     (intents.isReadyToBook ||
       (intents.hasBothDateAndTime && (hasExplicitBookingIntent || inActiveSlotSelection)) ||
       (intents.hasOnlyDate && intents.hasOnlyTime && (hasExplicitBookingIntent || inActiveSlotSelection)) ||
@@ -473,6 +483,7 @@ export async function runAiActionPipeline(
     // A. RESCHEDULING SCENARIO: Customer requested an alternative slot or reschedule
     const inheritedDate = new Date(activeBooking.start_time);
     const bookingTz = activeBooking.timezone || timezone;
+    const reschedRefDate = hasDateSpecified(inboundText) ? new Date() : inheritedDate;
 
     const check = await executeCheckAvailability({
       db,
@@ -482,7 +493,7 @@ export async function runAiActionPipeline(
       productKey: effectiveProductConfig.productKey || effectiveProductConfig.productServiceId,
       productConfig: effectiveProductConfig,
       preferredTimeText: inboundText,
-      referenceDate: inheritedDate,
+      referenceDate: reschedRefDate,
       timezone: bookingTz,
     });
 
@@ -523,7 +534,7 @@ export async function runAiActionPipeline(
           preferredTimeText: inboundText,
           customerName: contactRecord?.name || 'there',
           timezone: bookingTz,
-          referenceDate: inheritedDate,
+          referenceDate: reschedRefDate,
         });
 
         calendarResult = reschedRes;
@@ -616,19 +627,23 @@ export async function runAiActionPipeline(
         }
       }
 
-      // If current input has time but no date, combine with previous date
+      // If current input has time but no date, combine with previous user date
       if (hasTimeSpecified(preferredTimeText) && !hasDateSpecified(preferredTimeText)) {
         if (persistedState?.preferredDateText && hasDateSpecified(persistedState.preferredDateText)) {
           preferredTimeText = `${persistedState.preferredDateText} at ${preferredTimeText}`;
         } else {
-          const prevDateMsg = [...messages].reverse().find((m) => hasDateSpecified(m.content));
+          const prevDateMsg = [...messages]
+            .reverse()
+            .find((m) => m.role === 'user' && hasDateSpecified(m.content));
           if (prevDateMsg) {
             preferredTimeText = `${prevDateMsg.content} at ${preferredTimeText}`;
           }
         }
       } else if (hasDateSpecified(preferredTimeText) && !hasTimeSpecified(preferredTimeText)) {
-        // If current input has date but no time, combine with previous time
-        const prevTimeMsg = [...messages].reverse().find((m) => hasTimeSpecified(m.content));
+        // If current input has date but no time, combine with previous user time
+        const prevTimeMsg = [...messages]
+          .reverse()
+          .find((m) => m.role === 'user' && hasTimeSpecified(m.content));
         if (prevTimeMsg) {
           preferredTimeText = `${preferredTimeText} at ${prevTimeMsg.content}`;
         }

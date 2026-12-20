@@ -17,6 +17,7 @@ import { logAiAction } from './action-logger';
 import { applyContactTag, updateLeadTemperature } from './tag-service';
 import { applyScoringSignals } from './scoring-service';
 import { createInternalCrmNote, assignLeadToTeam } from './crm-service';
+import { syncCalendarBookingToStudent } from '@/lib/students/sync';
 import {
   type ProductKey,
   type ProductActionConfig,
@@ -94,7 +95,7 @@ export async function executeCheckAvailability(
   );
 
   // Never book or confirm a slot whose start time is already in the past
-  const nowMs = (referenceDate || new Date()).getTime();
+  const nowMs = Date.now();
   if (new Date(slot.startTime).getTime() <= nowMs + 5 * 60 * 1000) {
     return {
       available: false,
@@ -409,6 +410,26 @@ export async function executeBookAppointment(
       },
     });
 
+    // 7. Sync ABACUS_KIDS bookings into Students tab (Demo Date, Demo Time, Token, Stage)
+    const effectiveProd =
+      resolvedConfig.productKey || resolvedConfig.productServiceId || productKey;
+    if (effectiveProd === 'ABACUS_KIDS' || /abacus|kids/i.test(title)) {
+      try {
+        await syncCalendarBookingToStudent({
+          db,
+          accountId,
+          contactId,
+          startTimeIso: booking.start_time,
+          timezone: tz,
+          childName: context.childName,
+          childAge: context.childAge,
+          demoZoomUrl: booking.meet_link,
+        });
+      } catch (syncErr) {
+        console.error('[calendar-actions] student sync error:', syncErr);
+      }
+    }
+
     return {
       action: 'book_appointment',
       success: true,
@@ -538,6 +559,25 @@ export async function executeRescheduleAppointment(
         meetLink: res.booking.meet_link,
       },
     });
+
+    const effectiveProd =
+      resolvedConfig.productKey || resolvedConfig.productServiceId || productKey;
+    if (effectiveProd === 'ABACUS_KIDS' || /abacus|kids/i.test(res.booking.title || '')) {
+      try {
+        await syncCalendarBookingToStudent({
+          db,
+          accountId,
+          contactId,
+          startTimeIso: slot.startTime,
+          timezone: tz,
+          childName: context.childName,
+          childAge: context.childAge,
+          demoZoomUrl: res.booking.meet_link,
+        });
+      } catch (syncErr) {
+        console.error('[calendar-actions] student reschedule sync error:', syncErr);
+      }
+    }
 
     return {
       action: 'book_appointment',

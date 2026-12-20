@@ -6,6 +6,7 @@ import {
   applyStageTags,
   ensureStudentsPipeline,
   normalizeStageName,
+  syncStudentBookingToCalendar,
   upsertContactCustomFields,
 } from '@/lib/students/sync';
 
@@ -132,6 +133,35 @@ export async function PATCH(
           deal.contact_id,
           normalizeStageName(stageName)
         );
+      }
+
+      if (
+        typeof body?.demoDate === 'string' &&
+        body.demoDate.trim() &&
+        typeof body?.demoTime === 'string' &&
+        body.demoTime.trim()
+      ) {
+        try {
+          await syncStudentBookingToCalendar({
+            db: ctx.supabase,
+            accountId: ctx.accountId,
+            userId: ctx.userId,
+            contactId: deal.contact_id,
+            demoDate: body.demoDate.trim(),
+            demoTime: body.demoTime.trim(),
+            assignedTeacher:
+              typeof body?.assignedTeacher === 'string'
+                ? body.assignedTeacher.trim()
+                : undefined,
+            demoJoinToken: generatedToken,
+            demoZoomUrl:
+              typeof body?.demoZoomUrl === 'string'
+                ? body.demoZoomUrl.trim()
+                : undefined,
+          });
+        } catch (syncErr) {
+          console.error('[students/[id]] calendar sync error:', syncErr);
+        }
       }
     }
 

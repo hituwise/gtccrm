@@ -50,8 +50,7 @@ export function extractChildAge(text: string): number | null {
 export function hasDateSpecified(text: string): boolean {
   const lower = text.toLowerCase();
   if (
-    lower.includes('today') ||
-    lower.includes('tomorrow') ||
+    /\b(?:today|tomorrow|aaj|kal)\b/i.test(lower) ||
     lower.includes('day after tomorrow') ||
     lower.includes('in 2 days')
   ) {
@@ -267,12 +266,12 @@ export function parseBookingSlot(
   }
 
   if (!isExplicitDay) {
-    if (lower.includes('today')) {
+    if (/\b(?:today|aaj)\b/i.test(lower)) {
       targetYear = refParts.year;
       targetMonth = refParts.month;
       targetDay = refParts.day;
       isExplicitDay = true;
-    } else if (lower.includes('tomorrow')) {
+    } else if (/\b(?:tomorrow|kal)\b/i.test(lower)) {
       const d = addDays(new Date(refParts.year, refParts.month - 1, refParts.day), 1);
       targetYear = d.getFullYear();
       targetMonth = d.getMonth() + 1;
@@ -303,8 +302,15 @@ export function parseBookingSlot(
           let diff = i - curWeekdayIdx;
           if (lower.includes(`next ${dayName}`)) {
             diff += 7;
-          } else if (diff <= 0) {
+          } else if (diff < 0) {
             diff += 7; // Next occurrence
+          } else if (diff === 0 && targetHour !== null) {
+            // Same weekday: keep today (diff = 0) if the requested hour hasn't passed yet
+            if (targetHour < refParts.hour || (targetHour === refParts.hour && targetMinute <= refParts.minute)) {
+              diff += 7;
+            }
+          } else if (diff === 0) {
+            diff += 7;
           }
           const d = addDays(new Date(refParts.year, refParts.month - 1, refParts.day), diff);
           targetYear = d.getFullYear();
