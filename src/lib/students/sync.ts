@@ -148,7 +148,22 @@ export async function upsertContactCustomFields(
   );
 
   for (const [fieldName, value] of entries) {
-    const fieldId = defByName.get(fieldName.trim().toLowerCase());
+    let fieldId = defByName.get(fieldName.trim().toLowerCase());
+    if (!fieldId && fieldName.trim().toLowerCase() === 'next followup date') {
+      const { data: createdField } = await db
+        .from('custom_fields')
+        .insert({
+          account_id: accountId,
+          field_name: 'Next Followup Date',
+          field_type: 'text',
+        })
+        .select('id')
+        .single();
+      if (createdField?.id) {
+        fieldId = createdField.id;
+        defByName.set('next followup date', fieldId);
+      }
+    }
     if (!fieldId) continue;
 
     const { data: existingVal } = await db

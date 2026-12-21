@@ -132,6 +132,7 @@ export async function GET() {
           demoJoinCount: customMap['demo join count'] ?? '',
           erpLeadId: customMap['erp lead id'] ?? '',
           erpStatus: customMap['erp status'] ?? '',
+          nextFollowupDate: customMap['next followup date'] ?? '',
           tags,
           createdAt: deal.created_at,
           updatedAt: deal.updated_at,

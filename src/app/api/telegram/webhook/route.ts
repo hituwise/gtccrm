@@ -1614,7 +1614,8 @@ async function buildTodayLeadPilotSummary(
   const istDateStr = istNow.toISOString().slice(0, 10);
   const startOfTodayUtc = new Date(`${istDateStr}T00:00:00+05:30`).toISOString();
 
-  const [{ data: newLeads }, { data: bookings }, { data: inboundMsgs }] = await Promise.all([
+  const [{ data: newLeads }, { data: bookings }, { data: inboundMsgs }, { data: demoDoneNotes }] =
+    await Promise.all([
     db
       .from('contacts')
       .select('name, phone, email, created_at, contact_tags(tags(name))')
@@ -1637,6 +1638,14 @@ async function buildTodayLeadPilotSummary(
       .gte('created_at', startOfTodayUtc)
       .order('created_at', { ascending: false })
       .limit(20),
+    db
+      .from('contact_notes')
+      .select('body, created_at, contacts(name, phone)')
+      .eq('account_id', accountId)
+      .ilike('body', '%Demo Completed%')
+      .gte('created_at', startOfTodayUtc)
+      .order('created_at', { ascending: false })
+      .limit(15),
   ]);
 
   const fmtIstTime = (iso: string) =>
@@ -1681,6 +1690,18 @@ async function buildTodayLeadPilotSummary(
     if (inquiryLines.length >= 10) break;
   }
 
+  const demoDoneLines =
+    demoDoneNotes && demoDoneNotes.length > 0
+      ? demoDoneNotes.map((n) => {
+          const contact = Array.isArray(n.contacts) ? n.contacts[0] : n.contacts;
+          const label = contact?.name || contact?.phone || 'Student';
+          const ratingM = n.body.match(/Parent Rating:\s*(10|[1-9])\/10/i);
+          const pct = ratingM ? `${parseInt(ratingM[1], 10) * 10}%` : 'N/A';
+          const cleanBody = n.body.replace(/\s+/g, ' ').slice(0, 140);
+          return `• ${label} (${pct} conversion): ${cleanBody}`;
+        })
+      : ['• No Demo Done feedback logged yet today'];
+
   return [
     `LeadPilot Today (${istDateStr} IST) — GOC: GeniPlus Online Classes | GTC: GeniPlus Teachers Community`,
     ``,
@@ -1689,6 +1710,9 @@ async function buildTodayLeadPilotSummary(
     ``,
     `Bookings (${bookings?.length ?? 0}):`,
     ...bookingLines,
+    ``,
+    `Today's Demo Done & Conversion Likelihood (${demoDoneNotes?.length ?? 0}):`,
+    ...demoDoneLines,
     ``,
     `Recent Inquiries / Timing Messages:`,
     ...(inquiryLines.length > 0 ? inquiryLines : ['• No inbound messages yet today']),

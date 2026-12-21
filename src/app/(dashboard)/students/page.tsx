@@ -103,6 +103,7 @@ interface StudentItem {
   demoJoinedAt: string;
   demoJoinCount: string;
   erpLeadId: string;
+  nextFollowupDate: string;
   notes: string;
   tags: StudentTag[];
   createdAt: string;
@@ -326,6 +327,27 @@ export default function StudentsPage() {
       toast.success("Remarks saved");
     } catch {
       toast.error("Could not save remarks");
+    }
+  }
+
+  async function handleFollowupDateChange(id: string, nextDate: string) {
+    setStudents((prev) =>
+      prev.map((s) => (s.id === id ? { ...s, nextFollowupDate: nextDate } : s))
+    );
+    try {
+      const res = await fetch(`/api/students/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ nextFollowupDate: nextDate }),
+      });
+      if (!res.ok) throw new Error("Failed");
+      toast.success(
+        nextDate
+          ? `Follow-up scheduled for ${nextDate}`
+          : "Follow-up date cleared"
+      );
+    } catch {
+      toast.error("Could not save follow-up date");
     }
   }
 
@@ -1041,17 +1063,30 @@ export default function StudentsPage() {
                       </Select>
                     </td>
                     <td className="px-4 py-3">
-                      <Input
-                        className="h-8 min-w-[160px] text-xs"
-                        defaultValue={s.notes}
-                        placeholder="Add team remarks..."
-                        onBlur={(e) => {
-                          const val = e.target.value.trim();
-                          if (val !== (s.notes ?? "").trim()) {
-                            void handleNotesBlur(s.id, val);
-                          }
-                        }}
-                      />
+                      <div className="flex flex-col gap-1.5">
+                        <Input
+                          className="h-8 min-w-[160px] text-xs"
+                          defaultValue={s.notes}
+                          placeholder="Add team remarks..."
+                          onBlur={(e) => {
+                            const val = e.target.value.trim();
+                            if (val !== (s.notes ?? "").trim()) {
+                              void handleNotesBlur(s.id, val);
+                            }
+                          }}
+                        />
+                        <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                          <span className="shrink-0">Follow-up:</span>
+                          <input
+                            type="date"
+                            value={s.nextFollowupDate || ""}
+                            onChange={(e) =>
+                              void handleFollowupDateChange(s.id, e.target.value)
+                            }
+                            className="h-6 rounded border border-input bg-background px-1.5 text-[11px] text-foreground"
+                          />
+                        </div>
+                      </div>
                     </td>
                     <td className="px-4 py-3 text-right">
                       <div className="inline-flex items-center gap-1.5">

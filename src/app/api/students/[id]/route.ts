@@ -124,6 +124,10 @@ export async function PATCH(
           typeof body?.demoZoomUrl === 'string' ? body.demoZoomUrl : undefined,
         'Demo Join Token': generatedToken,
         'ERP Status': stageName,
+        'Next Followup Date':
+          typeof body?.nextFollowupDate === 'string'
+            ? body.nextFollowupDate
+            : undefined,
       });
 
       if (stageChanged && stageName) {

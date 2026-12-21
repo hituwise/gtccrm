@@ -67,37 +67,99 @@ export async function GET(request: Request) {
     .limit(1)
     .maybeSingle();
 
-  if (existingLog?.id) {
-    return NextResponse.json({
-      ok: true,
-      skipped: 'already_set_today',
-      istDate,
-    });
+  let sent = false;
+  if (!existingLog?.id) {
+    const message = isAfternoon
+      ? [
+          `⏰ Afternoon Reminder (${istDayShort}, ${istDate}):`,
+          `Today's Group Demo Class timing & teacher are still not set.`,
+          ``,
+          `Please reply to this message with today's timing and teacher (e.g. "5:00 PM with Pinal" or "4 PM Shruti, 6 PM Tejaswi") so LeadPilot AI shares the exact slot with parents.`,
+          ``,
+          `[LeadPilot Daily Demo Check-in: ${istDate}]`,
+        ].join('\n')
+      : [
+          `🌅 Good morning Team! (${istDayShort}, ${istDate})`,
+          `What is today's Group Demo Class timing, and which teacher will take it?`,
+          ``,
+          `Reply to this message with the timing & teacher (e.g. "5:00 PM with Pinal" or "4 PM Shruti, 6 PM Tejaswi") and I'll update today's schedule automatically.`,
+          ``,
+          `[LeadPilot Daily Demo Check-in: ${istDate}]`,
+        ].join('\n');
+
+    sent = await sendTelegramMessage(message);
   }
 
-  const message = isAfternoon
-    ? [
-        `⏰ Afternoon Reminder (${istDayShort}, ${istDate}):`,
-        `Today's Group Demo Class timing & teacher are still not set.`,
-        ``,
-        `Please reply to this message with today's timing and teacher (e.g. "5:00 PM with Pinal" or "4 PM Shruti, 6 PM Tejaswi") so LeadPilot AI shares the exact slot with parents.`,
-        ``,
-        `[LeadPilot Daily Demo Check-in: ${istDate}]`,
-      ].join('\n')
-    : [
-        `🌅 Good morning Team! (${istDayShort}, ${istDate})`,
-        `What is today's Group Demo Class timing, and which teacher will take it?`,
-        ``,
-        `Reply to this message with the timing & teacher (e.g. "5:00 PM with Pinal" or "4 PM Shruti, 6 PM Tejaswi") and I'll update today's schedule automatically.`,
-        ``,
-        `[LeadPilot Daily Demo Check-in: ${istDate}]`,
-      ].join('\n');
+  // At 10:00 AM IST morning run, also send today's scheduled Follow-up reminders
+  let followupsSent = 0;
+  if (!isAfternoon) {
+    try {
+      const [{ data: cfFollowups }, { data: planFollowups }] = await Promise.all([
+        db
+          .from('contact_custom_values')
+          .select('contact_id, custom_fields!inner(field_name)')
+          .eq('value', istDate),
+        db
+          .from('contact_payment_plans')
+          .select('contact_id, plan_name, total_amount, paid_amount')
+          .eq('account_id', acc.id)
+          .eq('next_followup_date', istDate)
+          .neq('status', 'cancelled'),
+      ]);
 
-  const sent = await sendTelegramMessage(message);
+      const followupIds = new Set<string>();
+      for (const r of (cfFollowups ?? []) as Array<{
+        contact_id: string;
+        custom_fields: { field_name?: string } | Array<{ field_name?: string }>;
+      }>) {
+        const cf = Array.isArray(r.custom_fields) ? r.custom_fields[0] : r.custom_fields;
+        if (cf?.field_name?.toLowerCase() === 'next followup date' && r.contact_id) {
+          followupIds.add(r.contact_id);
+        }
+      }
+      for (const p of planFollowups ?? []) {
+        if (p.contact_id) followupIds.add(p.contact_id);
+      }
+
+      if (followupIds.size > 0) {
+        const ids = Array.from(followupIds);
+        const [{ data: contacts }, { data: notes }] = await Promise.all([
+          db.from('contacts').select('id, name, phone').in('id', ids),
+          db
+            .from('contact_notes')
+            .select('contact_id, body, created_at')
+            .in('contact_id', ids)
+            .order('created_at', { ascending: false }),
+        ]);
+
+        const latestNoteByContact = new Map<string, string>();
+        for (const n of notes ?? []) {
+          if (!latestNoteByContact.has(n.contact_id)) {
+            latestNoteByContact.set(n.contact_id, n.body.replace(/\s+/g, ' ').slice(0, 90));
+          }
+        }
+
+        const lines = (contacts ?? []).map((c) => {
+          const note = latestNoteByContact.get(c.id);
+          return `• ${c.name || c.phone || 'Student'} (${c.phone || 'no phone'})${note ? `\n  Note: ${note}` : ''}`;
+        });
+
+        if (lines.length > 0) {
+          await sendTelegramMessage(
+            `📞 Follow-ups Due Today (${istDate}):\n${lines.join('\n')}`,
+          );
+          followupsSent = lines.length;
+        }
+      }
+    } catch (fErr) {
+      console.error('[daily-demo-checkin] followup alert error:', fErr);
+    }
+  }
 
   return NextResponse.json({
     ok: true,
     sent,
+    followupsSent,
     slot: isAfternoon ? 'afternoon' : 'morning',
     istDate,
   });
