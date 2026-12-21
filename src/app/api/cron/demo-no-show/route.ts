@@ -15,7 +15,9 @@ function isAuthorized(request: Request): boolean {
   const expected = process.env.CRON_SECRET || process.env.AUTOMATION_CRON_SECRET;
   if (!expected) return true;
   const auth = request.headers.get('authorization') || '';
-  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  const headerSecret = request.headers.get('x-cron-secret')?.trim() || '';
+  const token = bearer || headerSecret;
   if (!token) return false;
   const a = Buffer.from(token);
   const b = Buffer.from(expected);

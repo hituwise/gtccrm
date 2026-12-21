@@ -18,7 +18,7 @@
     },
     {
       "path": "/api/cron/demo-no-show",
-      "schedule": "*/15 * * * *"
+      "schedule": "0 15 * * *"
     }
   ]
 }
