@@ -163,8 +163,9 @@ export async function GET(request: Request) {
       await db.from('contact_notes').insert({
         account_id: b.account_id,
         contact_id: b.contact_id,
-        created_by: auditUserId,
-        body: `⏰ Auto-marked Demo Not Joined (no link click or attendance 25m after ${istTime} IST slot)`,
+        user_id: auditUserId,
+        author_type: 'agent',
+        note_text: `⏰ Auto-marked Demo Not Joined (no link click or attendance 25m after ${istTime} IST slot)`,
       });
     } catch {
       // best-effort

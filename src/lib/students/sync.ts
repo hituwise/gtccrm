@@ -677,9 +677,9 @@ export async function syncStudentBookingToCalendar(args: {
     await db.from('contact_notes').insert({
       account_id: accountId,
       contact_id: contactId,
-      conversation_id: conv?.id || null,
-      created_by: userId,
-      body: `📅 Demo Scheduled (Students Tab): ${demoDate} at ${demoTime}${assignedTeacher ? ` with ${assignedTeacher}` : ''}\n🔗 ${meetLink}`,
+      user_id: userId,
+      author_type: 'agent',
+      note_text: `📅 Demo Scheduled (Students Tab): ${demoDate} at ${demoTime}${assignedTeacher ? ` with ${assignedTeacher}` : ''}\n🔗 ${meetLink}`,
     });
   } catch {
     // best-effort

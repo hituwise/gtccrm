@@ -127,15 +127,15 @@ export async function GET(request: Request) {
           db.from('contacts').select('id, name, phone').in('id', ids),
           db
             .from('contact_notes')
-            .select('contact_id, body, created_at')
+            .select('contact_id, note_text, created_at')
             .in('contact_id', ids)
             .order('created_at', { ascending: false }),
         ]);
 
         const latestNoteByContact = new Map<string, string>();
         for (const n of notes ?? []) {
-          if (!latestNoteByContact.has(n.contact_id)) {
-            latestNoteByContact.set(n.contact_id, n.body.replace(/\s+/g, ' ').slice(0, 90));
+          if (!latestNoteByContact.has(n.contact_id) && n.note_text) {
+            latestNoteByContact.set(n.contact_id, n.note_text.replace(/\s+/g, ' ').slice(0, 90));
           }
         }
 

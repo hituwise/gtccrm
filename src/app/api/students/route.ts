@@ -35,6 +35,7 @@ export async function GET() {
           name,
           phone,
           email,
+          lead_score,
           conversations(id, updated_at, last_message_at),
           contact_tags(tags(id, name, color)),
           contact_custom_values(value, custom_fields(field_name))
@@ -133,6 +134,7 @@ export async function GET() {
           erpLeadId: customMap['erp lead id'] ?? '',
           erpStatus: customMap['erp status'] ?? '',
           nextFollowupDate: customMap['next followup date'] ?? '',
+          leadScore: (contact?.lead_score as number | null) ?? null,
           tags,
           createdAt: deal.created_at,
           updatedAt: deal.updated_at,

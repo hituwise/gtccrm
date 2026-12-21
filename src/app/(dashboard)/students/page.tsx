@@ -104,6 +104,7 @@ interface StudentItem {
   demoJoinCount: string;
   erpLeadId: string;
   nextFollowupDate: string;
+  leadScore?: number | null;
   notes: string;
   tags: StudentTag[];
   createdAt: string;
@@ -970,6 +971,20 @@ export default function StudentsPage() {
                         {s.demoJoinedAt ? (
                           <Badge className="bg-emerald-500/15 text-emerald-400 border-emerald-500/30 text-[10px]">
                             Joined {s.demoJoinCount ? `(${s.demoJoinCount}x)` : ""}
+                          </Badge>
+                        ) : null}
+                        {typeof s.leadScore === "number" && s.leadScore > 0 ? (
+                          <Badge
+                            variant="outline"
+                            className={`text-[10px] ${
+                              s.leadScore >= 70
+                                ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-400"
+                                : s.leadScore >= 40
+                                  ? "border-amber-500/40 bg-amber-500/10 text-amber-400"
+                                  : "border-muted text-muted-foreground"
+                            }`}
+                          >
+                            {s.leadScore}%
                           </Badge>
                         ) : null}
                       </div>

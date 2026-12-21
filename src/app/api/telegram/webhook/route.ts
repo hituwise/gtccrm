@@ -835,8 +835,9 @@ export async function POST(request: Request) {
             await db.from('contact_notes').insert({
               account_id: accountId,
               contact_id: targetContactId,
-              created_by: auditUserId,
-              body: `✅ Demo Joined (logged via Telegram${teacherName ? ` — Teacher: ${teacherName}` : ''}): "${trimmedText}"`,
+              user_id: auditUserId,
+              author_type: 'agent',
+              note_text: `✅ Demo Joined (logged via Telegram${teacherName ? ` — Teacher: ${teacherName}` : ''}): "${trimmedText}"`,
             });
           } catch {
             // best-effort
@@ -965,12 +966,23 @@ export async function POST(request: Request) {
           }
 
           try {
+            const feedbackBody = `🎓 Demo Completed | Teacher: ${matchedTeacher || 'Not specified'} | Parent Rating: ${rating !== null ? `${rating}/10` : 'Not rated'}\nNote: "${trimmedText}"`;
             await db.from('contact_notes').insert({
               account_id: accountId,
               contact_id: targetContactId,
-              created_by: auditUserId,
-              body: `🎓 Demo Completed | Teacher: ${matchedTeacher || 'Not specified'} | Parent Rating: ${rating !== null ? `${rating}/10` : 'Not rated'}\nNote: "${trimmedText}"`,
+              user_id: auditUserId,
+              author_type: 'agent',
+              note_text: feedbackBody,
             });
+            await db
+              .from('deals')
+              .update({
+                notes: `${rating !== null ? `${rating * 10}% | ` : ''}${trimmedText.slice(0, 180)}`,
+                updated_at: nowIso,
+              })
+              .eq('account_id', accountId)
+              .eq('pipeline_id', pipelineId)
+              .eq('contact_id', targetContactId);
           } catch {
             // best-effort
           }
@@ -1240,8 +1252,9 @@ export async function POST(request: Request) {
             await db.from('contact_notes').insert({
               account_id: accountId,
               contact_id: targetContactId,
-              created_by: auditUserId,
-              body:
+              user_id: auditUserId,
+              author_type: 'agent',
+              note_text:
                 paidAmount > 0
                   ? `💰 Payment Received via Telegram: ₹${paidAmount} (Total Paid: ₹${newPaid} / ₹${totalAmount})`
                   : `📋 Plan Updated via Telegram: ₹${totalAmount}${newPlanName ? ` (${newPlanName})` : ''} (Paid: ₹${newPaid})`,
@@ -1542,12 +1555,23 @@ export async function POST(request: Request) {
                 await db.from('contacts').update({ lead_score: pct }).eq('id', picked.contactId);
 
                 try {
+                  const noteStr = `🎓 Demo Completed | Teacher: ${fb.teacherName || 'Team'} | Parent Rating: ${score}/10 (${pct}%)\nFeedback: ${fb.summary || trimmedText}`;
                   await db.from('contact_notes').insert({
                     account_id: accountId,
                     contact_id: picked.contactId,
-                    created_by: auditUserId,
-                    body: `🎓 Demo Completed | Teacher: ${fb.teacherName || 'Team'} | Parent Rating: ${score}/10 (${pct}%)\nFeedback: ${fb.summary || trimmedText}`,
+                    user_id: auditUserId,
+                    author_type: 'agent',
+                    note_text: noteStr,
                   });
+                  await db
+                    .from('deals')
+                    .update({
+                      notes: `${pct}% ${temp.toUpperCase()} | ${fb.summary || trimmedText}`.slice(0, 220),
+                      updated_at: new Date().toISOString(),
+                    })
+                    .eq('account_id', accountId)
+                    .eq('pipeline_id', pipelineId)
+                    .eq('contact_id', picked.contactId);
                 } catch {
                   // best-effort
                 }
@@ -1866,9 +1890,9 @@ async function buildTodayLeadPilotSummary(
       .limit(20),
     db
       .from('contact_notes')
-      .select('body, created_at, contacts(name, phone)')
+      .select('note_text, created_at, contacts(name, phone)')
       .eq('account_id', accountId)
-      .ilike('body', '%Demo Completed%')
+      .ilike('note_text', '%Demo Completed%')
       .gte('created_at', startOfTodayUtc)
       .order('created_at', { ascending: false })
       .limit(15),
@@ -1921,9 +1945,10 @@ async function buildTodayLeadPilotSummary(
       ? demoDoneNotes.map((n) => {
           const contact = Array.isArray(n.contacts) ? n.contacts[0] : n.contacts;
           const label = contact?.name || contact?.phone || 'Student';
-          const ratingM = n.body.match(/Parent Rating:\s*(10|[1-9])\/10/i);
+          const text = n.note_text || '';
+          const ratingM = text.match(/Parent Rating:\s*(10|[1-9])\/10/i);
           const pct = ratingM ? `${parseInt(ratingM[1], 10) * 10}%` : 'N/A';
-          const cleanBody = n.body.replace(/\s+/g, ' ').slice(0, 140);
+          const cleanBody = text.replace(/\s+/g, ' ').slice(0, 140);
           return `• ${label} (${pct} conversion): ${cleanBody}`;
         })
       : ['• No Demo Done feedback logged yet today'];
