@@ -1349,6 +1349,178 @@ export async function POST(request: Request) {
           trimmedText
         );
 
+      // Natural-language teacher feedback detector:
+      // Catches messages like "Riblin achha kar rahi thi, parents show interest in zero level"
+      if (aiConfig && trimmedText.length > 8 && !trimmedText.startsWith('/')) {
+        try {
+          const fbRes = await generateReply({
+            config: aiConfig,
+            systemPrompt:
+              'Classify an internal team Telegram message for an Abacus academy CRM. ' +
+              'Return ONLY valid JSON: ' +
+              '{"intent": "student_feedback" | "general_question", "studentName": string|null, "phoneLast10": string|null, "teacherName": string|null, "score1to10": number|null, "summary": string|null}. ' +
+              'Rules: Use "student_feedback" whenever a team member or teacher shares observations, demo performance, parent interest, level recommendation (e.g. zero level, level 1), or feedback about a specific child/parent. ' +
+              'If score1to10 is not explicitly stated, infer a realistic 1-10 conversion score from their tone (e.g. strong parent interest / child doing well = 8, moderate/thinking = 6, low interest = 3).',
+            messages: [{ role: 'user', content: trimmedText }],
+          });
+          const fbMatch = fbRes.text?.match(/\{[\s\S]*\}/);
+          if (fbMatch) {
+            const fb = JSON.parse(fbMatch[0]) as {
+              intent?: string;
+              studentName?: string | null;
+              phoneLast10?: string | null;
+              teacherName?: string | null;
+              score1to10?: number | null;
+              summary?: string | null;
+            };
+            if (fb.intent === 'student_feedback' && (fb.studentName || fb.phoneLast10)) {
+              const score =
+                typeof fb.score1to10 === 'number' && fb.score1to10 >= 1 && fb.score1to10 <= 10
+                  ? Math.round(fb.score1to10)
+                  : 7;
+              const pct = score * 10;
+              const auditUserId = await resolveAuditUserId(db, accountId);
+              const { pipelineId, stages } = await ensureStudentsPipeline(db, accountId, auditUserId);
+              const doneStage = stages.find((s) => s.name === 'Demo Done');
+
+              type FbCandidate = { contactId: string; label: string; phone: string };
+              const fbCandidates = new Map<string, FbCandidate>();
+
+              if (fb.phoneLast10) {
+                const { data: pHits } = await db
+                  .from('contacts')
+                  .select('id, name, phone')
+                  .eq('account_id', accountId)
+                  .ilike('phone', `%${fb.phoneLast10}%`)
+                  .limit(5);
+                for (const c of pHits ?? []) {
+                  fbCandidates.set(c.id, {
+                    contactId: c.id,
+                    label: c.name || c.phone || fb.phoneLast10,
+                    phone: c.phone || '',
+                  });
+                }
+              }
+
+              if (fbCandidates.size === 0 && fb.studentName && fb.studentName.trim().length >= 2) {
+                const q = fb.studentName.trim();
+                const [{ data: dHits }, { data: cHits }, { data: cfHits }] = await Promise.all([
+                  db
+                    .from('deals')
+                    .select('contact_id, title')
+                    .eq('account_id', accountId)
+                    .eq('pipeline_id', pipelineId)
+                    .ilike('title', `%${q}%`)
+                    .limit(5),
+                  db
+                    .from('contacts')
+                    .select('id, name, phone')
+                    .eq('account_id', accountId)
+                    .ilike('name', `%${q}%`)
+                    .limit(5),
+                  db
+                    .from('contact_custom_values')
+                    .select('contact_id, value')
+                    .ilike('value', `%${q}%`)
+                    .limit(5),
+                ]);
+                const ids = new Set<string>();
+                for (const d of dHits ?? []) if (d.contact_id) ids.add(d.contact_id);
+                for (const c of cHits ?? []) ids.add(c.id);
+                for (const cf of cfHits ?? []) if (cf.contact_id) ids.add(cf.contact_id);
+
+                if (ids.size > 0) {
+                  const { data: loaded } = await db
+                    .from('contacts')
+                    .select('id, name, phone')
+                    .eq('account_id', accountId)
+                    .in('id', Array.from(ids));
+                  const titleMap = new Map((dHits ?? []).map((d) => [d.contact_id, d.title]));
+                  for (const c of loaded ?? []) {
+                    const childTitle = titleMap.get(c.id);
+                    fbCandidates.set(c.id, {
+                      contactId: c.id,
+                      label: childTitle && childTitle !== c.name ? `${childTitle} (Parent: ${c.name || 'N/A'})` : c.name || c.phone || q,
+                      phone: c.phone || '',
+                    });
+                  }
+                }
+              }
+
+              if (fbCandidates.size === 0) {
+                await sendTelegramMessage(
+                  `⚠️ I recognized this as teacher feedback (${score}/10 — ${pct}% conversion), but couldn't find a student named "${fb.studentName || fb.phoneLast10}" in LeadPilot.\nPlease reply with their 10-digit WhatsApp number so I can save it to their profile.`,
+                  String(msg.chat.id)
+                );
+                return NextResponse.json({ ok: true });
+              }
+
+              if (fbCandidates.size > 1 && !fb.phoneLast10) {
+                const list = Array.from(fbCandidates.values())
+                  .slice(0, 5)
+                  .map((c, idx) => `${idx + 1}. ${c.label} (${c.phone || 'no phone'})`)
+                  .join('\n');
+                await sendTelegramMessage(
+                  `Found multiple students matching "${fb.studentName}". Reply with their 10-digit phone number to save this ${score}/10 feedback:\n${list}`,
+                  String(msg.chat.id)
+                );
+                return NextResponse.json({ ok: true });
+              }
+
+              const picked = Array.from(fbCandidates.values())[0];
+              if (doneStage) {
+                const { data: existingDeal } = await db
+                  .from('deals')
+                  .select('id, stage_id')
+                  .eq('account_id', accountId)
+                  .eq('pipeline_id', pipelineId)
+                  .eq('contact_id', picked.contactId)
+                  .limit(1)
+                  .maybeSingle();
+                const curStage = stages.find((s) => s.id === existingDeal?.stage_id)?.name;
+                if (existingDeal?.id && (!curStage || ['New Lead', 'Demo Booked', 'Demo Joined', 'Demo Not Joined'].includes(curStage))) {
+                  await db
+                    .from('deals')
+                    .update({ stage_id: doneStage.id, updated_at: new Date().toISOString() })
+                    .eq('id', existingDeal.id);
+                }
+              }
+
+              await upsertContactCustomFields(db, accountId, picked.contactId, {
+                'Assigned Teacher': fb.teacherName?.trim() || undefined,
+                'ERP Status': 'Demo Done',
+              });
+              await applyStageTags(db, accountId, picked.contactId, 'Demo Done');
+              const temp = score >= 7 ? 'hot' : score >= 4 ? 'warm' : 'cold';
+              await updateLeadTemperature(db, accountId, picked.contactId, temp);
+              await db
+                .from('contacts')
+                .update({ lead_score: pct })
+                .eq('id', picked.contactId);
+
+              try {
+                await db.from('contact_notes').insert({
+                  account_id: accountId,
+                  contact_id: picked.contactId,
+                  created_by: auditUserId,
+                  body: `🎓 Demo Completed | Teacher: ${fb.teacherName || 'Team'} | Parent Rating: ${score}/10 (${pct}%)\nFeedback: ${fb.summary || trimmedText}`,
+                });
+              } catch {
+                // best-effort
+              }
+
+              await sendTelegramMessage(
+                `✅ Saved Teacher Feedback for ${picked.label} (${picked.phone || 'no phone'})\n⭐ Conversion Score: ${score}/10 (${pct}% — ${temp.toUpperCase()})\n📝 ${fb.summary || trimmedText}\nStage: Demo Done`,
+                String(msg.chat.id)
+              );
+              return NextResponse.json({ ok: true });
+            }
+          }
+        } catch (fbErr) {
+          console.error('[telegram/webhook] natural feedback detector error:', fbErr);
+        }
+      }
+
       const [knowledge, liveSummary] = await Promise.all([
         retrieveKnowledge(db, accountId, aiConfig, msg.text, 5),
         wantsLiveCrmData
