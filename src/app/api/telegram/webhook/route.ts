@@ -19,6 +19,7 @@ import {
 } from '@/lib/students/sync';
 import { resolveAuditUserId } from '@/lib/api/v1/contacts';
 import { syncContactDealWithPaymentPlan } from '@/lib/payments/sync-deal';
+import { updateLeadTemperature } from '@/lib/ai/actions/tag-service';
 
 interface TelegramMessage {
   message_id?: number;
@@ -842,12 +843,145 @@ export async function POST(request: Request) {
           }
 
           await sendTelegramMessage(
-            `✅ Marked ${displayName} as Demo Joined${teacherName ? ` (Teacher: ${teacherName})` : ''}.`,
+            `✅ Marked ${displayName} as Demo Joined${teacherName ? ` (Teacher: ${teacherName})` : ''}.\n\n🎓 After the demo finishes, reply to this message with:\n1. Who took this demo?\n2. Parent rating out of 10 (e.g. "Pinal, 8/10")\n[LeadPilot Demo Feedback: ${targetContactId}] [acc:${accountId}]`,
             String(msg.chat.id)
           );
         } catch (err) {
           console.error('[telegram/webhook] demo joined log error:', err);
           await sendTelegramMessage('Failed to record Demo Joined.', String(msg.chat.id));
+        }
+        return NextResponse.json({ ok: true });
+      }
+
+      // Demo completion & parent rating (out of 10):
+      // Either swipe-reply to "[LeadPilot Demo Feedback: <contactId>]" or post "demo done for Aarav by Pinal, 8/10"
+      const feedbackTagMatch = (msg.reply_to_message?.text || '').match(
+        /\[LeadPilot Demo Feedback:\s*([a-f0-9-]+)\]/i
+      );
+      const isDirectDemoDone = /\bdemo\s+(?:done|completed|finished|over)\b/i.test(trimmedText);
+      if (feedbackTagMatch || isDirectDemoDone) {
+        try {
+          void sendTelegramTyping(String(msg.chat.id));
+          const ratingMatch =
+            trimmedText.match(/\b(10|[1-9])\s*(?:\/\s*10|out\s*of\s*10)\b/i) ||
+            trimmedText.match(/\b(?:rating|score|scale)\s*[:\-]?\s*(10|[1-9])\b/i);
+          const rating = ratingMatch ? parseInt(ratingMatch[1], 10) : null;
+
+          const { data: allTeachers } = await db
+            .from('team_teachers')
+            .select('name')
+            .eq('account_id', accountId);
+          const teacherNames = (allTeachers ?? []).map((t) => t.name).filter(Boolean);
+          const matchedTeacher =
+            teacherNames.find((n) =>
+              trimmedText.toLowerCase().includes(n.toLowerCase().split(' ')[0])
+            ) ||
+            trimmedText.match(/\b(?:by|with|teacher|taken\s+by)\s+([a-z][a-z\s]{1,20})/i)?.[1]?.trim() ||
+            null;
+
+          const auditUserId = await resolveAuditUserId(db, accountId);
+          const { pipelineId, stages } = await ensureStudentsPipeline(db, accountId, auditUserId);
+          const doneStage = stages.find((s) => s.name === 'Demo Done');
+
+          let targetContactId: string | null = feedbackTagMatch?.[1] ?? null;
+          let displayName = '';
+
+          if (!targetContactId) {
+            let nameQuery = trimmedText
+              .replace(/\bdemo\s+(?:done|completed|finished|over)\b/gi, ' ')
+              .replace(/\b(?:10|[1-9])\s*(?:\/\s*10|out\s*of\s*10)\b/gi, ' ')
+              .replace(/\b(?:rating|score|scale)\s*[:\-]?\s*(?:10|[1-9])\b/gi, ' ')
+              .replace(/\b(?:by|with|teacher|taken|for|of)\b/gi, ' ')
+              .trim();
+            if (matchedTeacher) {
+              nameQuery = nameQuery.replace(new RegExp(matchedTeacher, 'gi'), ' ').trim();
+            }
+            nameQuery = nameQuery.replace(/[:\-–—.,]/g, ' ').replace(/\s+/g, ' ').trim();
+
+            if (nameQuery.length >= 2) {
+              const { data: dealHit } = await db
+                .from('deals')
+                .select('contact_id, title')
+                .eq('account_id', accountId)
+                .eq('pipeline_id', pipelineId)
+                .ilike('title', `%${nameQuery}%`)
+                .limit(1)
+                .maybeSingle();
+              if (dealHit?.contact_id) {
+                targetContactId = dealHit.contact_id;
+                displayName = dealHit.title;
+              } else {
+                const { data: contactHit } = await db
+                  .from('contacts')
+                  .select('id, name, phone')
+                  .eq('account_id', accountId)
+                  .or(`name.ilike.%${nameQuery}%,phone.ilike.%${nameQuery}%`)
+                  .limit(1)
+                  .maybeSingle();
+                if (contactHit?.id) {
+                  targetContactId = contactHit.id;
+                  displayName = contactHit.name || contactHit.phone || nameQuery;
+                }
+              }
+            }
+          }
+
+          if (!targetContactId) {
+            await sendTelegramMessage(
+              'Could not identify which student completed the demo. Reply to the Demo Joined card or write e.g. "demo done for Aarav by Pinal, 8/10".',
+              String(msg.chat.id)
+            );
+            return NextResponse.json({ ok: true });
+          }
+
+          if (!displayName) {
+            const { data: c } = await db
+              .from('contacts')
+              .select('name, phone')
+              .eq('id', targetContactId)
+              .maybeSingle();
+            displayName = c?.name || c?.phone || targetContactId;
+          }
+
+          const nowIso = new Date().toISOString();
+          if (doneStage) {
+            await db
+              .from('deals')
+              .update({ stage_id: doneStage.id, updated_at: nowIso })
+              .eq('account_id', accountId)
+              .eq('pipeline_id', pipelineId)
+              .eq('contact_id', targetContactId);
+          }
+
+          await upsertContactCustomFields(db, accountId, targetContactId, {
+            'Assigned Teacher': matchedTeacher || undefined,
+            'ERP Status': 'Demo Done',
+          });
+          await applyStageTags(db, accountId, targetContactId, 'Demo Done');
+
+          if (rating !== null) {
+            const temp = rating >= 7 ? 'hot' : rating >= 4 ? 'warm' : 'cold';
+            await updateLeadTemperature(db, accountId, targetContactId, temp);
+          }
+
+          try {
+            await db.from('contact_notes').insert({
+              account_id: accountId,
+              contact_id: targetContactId,
+              created_by: auditUserId,
+              body: `🎓 Demo Completed | Teacher: ${matchedTeacher || 'Not specified'} | Parent Rating: ${rating !== null ? `${rating}/10` : 'Not rated'}\nNote: "${trimmedText}"`,
+            });
+          } catch {
+            // best-effort
+          }
+
+          await sendTelegramMessage(
+            `✅ Recorded Demo Done for ${displayName}\n👩‍🏫 Teacher: ${matchedTeacher || 'Not specified'}\n⭐ Parent Rating: ${rating !== null ? `${rating}/10` : 'Not rated'}\nStage updated to Demo Done.`,
+            String(msg.chat.id)
+          );
+        } catch (err) {
+          console.error('[telegram/webhook] demo feedback error:', err);
+          await sendTelegramMessage('Failed to record demo completion feedback.', String(msg.chat.id));
         }
         return NextResponse.json({ ok: true });
       }
@@ -1211,7 +1345,7 @@ export async function POST(request: Request) {
       }
 
       const wantsLiveCrmData =
-        /\b(?:today|aaj|lead|leads|booking|bookings|booked|slot|timing|time|schedule|inquiry|inquiries|pucha|aayi|kitni|kitne|kaun)\b/i.test(
+        /\b(?:today|aaj|lead|leads|booking|bookings|booked|slot|timing|time|schedule|inquiry|inquiries|pucha|aayi|kitni|kitne|kaun|demo|student|status)\b/i.test(
           trimmedText
         );
 
@@ -1221,19 +1355,28 @@ export async function POST(request: Request) {
           ? buildTodayLeadPilotSummary(db, accountId)
           : Promise.resolve(''),
       ]);
-      const { systemPrompt: basePrompt } = await buildTenantAiSystemPrompt(
-        db,
-        accountId,
-        aiConfig.systemPrompt
-      );
       const kbSection =
         knowledge.length > 0
-          ? `\n\n[RELEVANT KNOWLEDGE BASE EXCERPTS]:\n${knowledge.join('\n---\n')}`
+          ? `\n\n[KNOWLEDGE BASE]:\n${knowledge.join('\n---\n')}`
           : '';
       const liveSection = liveSummary
         ? `\n\n[LIVE LEADPILOT DATA FOR TODAY (IST)]:\n${liveSummary}`
         : '';
-      const telegramPrompt = `${basePrompt}${kbSection}${liveSection}\n\n[TELEGRAM ADMIN MODE — IMPORTANT]: You are speaking with Hitendra or his internal team on Telegram — NEVER treat them as a customer and NEVER ask them for email ID, password, kid's name, or parent name. Answer their question directly from the Knowledge Base and [LIVE LEADPILOT DATA FOR TODAY (IST)], or if they want to propose a slot to a lead, remind them to reply directly to that lead's Telegram alert.`;
+
+      const telegramPrompt =
+        `You are LeadPilot, the internal AI operations assistant for Hitendra and the GeniPlus team (Pinal, Shruti, Tejaswi) inside their private Telegram group.\n` +
+        `CRITICAL RULES:\n` +
+        `1. You are ONLY talking to the INTERNAL TEAM — NEVER treat the speaker as a parent, teacher-lead, or customer.\n` +
+        `2. NEVER ask the team member to book a demo, NEVER ask for their name, child's name, email, or preferred slot.\n` +
+        `3. Answer concisely in clear English/Hinglish using the [KNOWLEDGE BASE] and [LIVE LEADPILOT DATA FOR TODAY (IST)].\n` +
+        `4. If the team wants to:\n` +
+        `   - Check today's leads/demos -> /today\n` +
+        `   - Send live reminder for a slot -> "demo for 5:00 PM send live reminder"\n` +
+        `   - Log attendance -> "<Name> joined demo at 6:00 PM with <Teacher>"\n` +
+        `   - Log demo completion & rating -> "demo done for <Name> by <Teacher>, 8/10"\n` +
+        `   - Set today's group demo timing -> "today group demo 5:00 PM with Pinal"\n` +
+        `   - Propose a slot to a specific lead -> swipe-reply to that lead's Telegram alert.\n` +
+        `${kbSection}${liveSection}`;
 
       const result = await generateReply({
         config: aiConfig,
@@ -1340,7 +1483,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: true });
   }
 
-  // 4. Reply to handoff alert (or kb: ...) -> Save Q&A to Knowledge Base
+  // 4. Reply to handoff alert (or kb: ...) -> Guard against one-off timings/dates polluting KB
   const questionMatch = replySource.match(/^Question:\s*(.+)$/m);
   const question = questionMatch?.[1]?.trim() || 'Customer inquiry';
   const answer = msg.text.trim();
@@ -1348,10 +1491,59 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: true });
   }
 
+  const isExplicitKb = /^kb:/i.test(answer);
+  const cleanAnswer = answer.replace(/^kb:\s*/i, '').trim();
+  const looksLikeOneOffTiming =
+    !isExplicitKb &&
+    (/\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/i.test(cleanAnswer) ||
+      /\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/i.test(cleanAnswer) ||
+      /\b(?:today|tomorrow|aaj|kal|available|slot|book|reschedule)\b/i.test(cleanAnswer));
+
+  if (looksLikeOneOffTiming) {
+    try {
+      const db = supabaseAdmin();
+      if (convMatch) {
+        const conversationId = convMatch[1];
+        const { data: conv } = await db
+          .from('conversations')
+          .select('id, account_id, contact_id, user_id')
+          .eq('id', conversationId)
+          .maybeSingle();
+        const { data: acc } = conv
+          ? await db.from('accounts').select('owner_user_id').eq('id', conv.account_id).maybeSingle()
+          : { data: null };
+        const senderUserId = conv?.user_id || acc?.owner_user_id;
+        if (conv && senderUserId) {
+          await engineSendText({
+            accountId: conv.account_id,
+            userId: senderUserId,
+            conversationId: conv.id,
+            contactId: conv.contact_id,
+            text: cleanAnswer,
+            aiGenerated: false,
+          });
+          await db.from('conversations').update({ ai_autoreply_disabled: false }).eq('id', conv.id);
+          await sendTelegramMessage(
+            `📤 Sent timing/reply directly to lead on WhatsApp (NOT saved to Knowledge Base, since it's a one-off date/slot). Prefix with "kb:" if you ever want to save something permanently.`,
+            String(msg.chat.id)
+          );
+          return NextResponse.json({ ok: true });
+        }
+      }
+      await sendTelegramMessage(
+        `ℹ️ Skipped saving "${cleanAnswer}" to Knowledge Base because it looks like a one-off date/timing. Prefix with "kb:" if you actually want this saved permanently.`,
+        String(msg.chat.id)
+      );
+    } catch (err) {
+      console.error('[telegram/webhook] one-off timing forward error:', err);
+    }
+    return NextResponse.json({ ok: true });
+  }
+
   try {
     const db = supabaseAdmin();
     const title = `Telegram KB: ${question.slice(0, 60)}`;
-    const content = `Q: ${question}\nA: ${answer}`;
+    const content = `Q: ${question}\nA: ${cleanAnswer}`;
 
     const { data: doc, error: insertErr } = await db
       .from('ai_knowledge_documents')
