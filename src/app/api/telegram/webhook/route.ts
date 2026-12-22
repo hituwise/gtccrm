@@ -134,23 +134,60 @@ export async function POST(request: Request) {
         let replyText: string;
         let telegramStatusSuffix = '';
         if (action === 'approve') {
-          const [{ data: contact }, state, aiConfig, activeBooking] = await Promise.all([
-            db
-              .from('contacts')
-              .select('name, email')
-              .eq('id', conv.contact_id)
-              .maybeSingle(),
-            getPersistedConversationState(db, conv.id).catch(() => null),
-            loadAiConfig(db, conv.account_id).catch(() => null),
-            findActiveBookingForContact(db, conv.account_id, conv.contact_id).catch(() => null),
-          ]);
+          const [{ data: contact }, state, aiConfig, activeBooking, { data: recentMsgs }, { data: cvals }] =
+            await Promise.all([
+              db
+                .from('contacts')
+                .select('name, email')
+                .eq('id', conv.contact_id)
+                .maybeSingle(),
+              getPersistedConversationState(db, conv.id).catch(() => null),
+              loadAiConfig(db, conv.account_id).catch(() => null),
+              findActiveBookingForContact(db, conv.account_id, conv.contact_id).catch(() => null),
+              db
+                .from('messages')
+                .select('sender_type, content_text')
+                .eq('conversation_id', conv.id)
+                .order('created_at', { ascending: false })
+                .limit(10),
+              db
+                .from('contact_custom_values')
+                .select('value, custom_fields(field_name)')
+                .eq('contact_id', conv.contact_id),
+            ]);
           const leadName = contact?.name || 'there';
           const effectiveEmail = contact?.email || state?.email || null;
+
+          // Extract fallback slot from Telegram alert text, recent messages, or Student custom fields
+          const alertText = callback.message?.text || '';
+          const alertSlotMatch = alertText.match(/(?:Slot|Time|Requested)\s*:\s*(.+)/i);
+          let cfDemoDate = '';
+          let cfDemoTime = '';
+          for (const row of (cvals ?? []) as Array<{
+            value: string;
+            custom_fields: { field_name?: string } | Array<{ field_name?: string }> | null;
+          }>) {
+            const cf = Array.isArray(row.custom_fields) ? row.custom_fields[0] : row.custom_fields;
+            const fn = cf?.field_name?.trim().toLowerCase();
+            if (fn === 'demo date' && row.value) cfDemoDate = row.value.trim();
+            if (fn === 'demo time' && row.value) cfDemoTime = row.value.trim();
+          }
+          const msgTimeMatch = (recentMsgs ?? [])
+            .map((m) =>
+              (m.content_text || '').match(
+                /\b(\d{1,2}(?::\d{2})?\s*(?:am|pm))\b/i
+              )?.[1]
+            )
+            .find(Boolean);
+
           const slotText =
             state?.parsedStartTime ||
             (state?.preferredDateText && state?.preferredTimeText
               ? `${state.preferredDateText} at ${state.preferredTimeText}`
-              : state?.preferredDateText || state?.preferredTimeText || null);
+              : state?.preferredDateText || state?.preferredTimeText) ||
+            (cfDemoDate && cfDemoTime ? `${cfDemoDate} at ${cfDemoTime}` : cfDemoTime || null) ||
+            alertSlotMatch?.[1]?.trim() ||
+            (msgTimeMatch ? `today at ${msgTimeMatch}` : null);
           const resolvedKey = (state?.productKey || 'ABACUS_KIDS') as ProductKey;
           const productConfigsMap = aiConfig?.productConfigs as
             | Record<string, TenantProductConfig>
@@ -200,6 +237,14 @@ export async function POST(request: Request) {
             telegramStatusSuffix = '\n📅 Existing Google Calendar event confirmed.';
           } else {
             telegramStatusSuffix = '\n⚠️ No date/time slot saved on this thread to create a calendar event.';
+          }
+
+          if (!bookedIsoStart && !slotText) {
+            await sendTelegramMessage(
+              `⚠️ No date/time found for ${leadName} on this thread — please swipe-reply to this alert with the exact time (e.g. "4:00 PM today") so we send a complete confirmation with time.`,
+              String(chatId)
+            );
+            return NextResponse.json({ ok: true });
           }
 
           if (bookedIsoStart) {
