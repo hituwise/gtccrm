@@ -151,6 +151,35 @@ export async function GET(request: Request) {
           followupsSent = lines.length;
         }
       }
+
+      // Also send persistent 24h+ post-demo follow-up list until Enrolled or Lost
+      const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+      const { data: pendingDecisions } = await db
+        .from('deals')
+        .select('title, notes, updated_at, contact_id, pipeline_stages!inner(name), contacts(name, phone, lead_score)')
+        .eq('account_id', acc.id)
+        .in('pipeline_stages.name', ['Demo Joined', 'Demo Done', 'Demo Not Joined'])
+        .lte('updated_at', twentyFourHoursAgo)
+        .order('updated_at', { ascending: false })
+        .limit(20);
+
+      if (pendingDecisions && pendingDecisions.length > 0) {
+        const sorted = [...pendingDecisions].sort((a, b) => {
+          const ca = Array.isArray(a.contacts) ? a.contacts[0] : a.contacts;
+          const cb = Array.isArray(b.contacts) ? b.contacts[0] : b.contacts;
+          return Number(cb?.lead_score ?? 0) - Number(ca?.lead_score ?? 0);
+        });
+        const decisionLines = sorted.map((d) => {
+          const c = Array.isArray(d.contacts) ? d.contacts[0] : d.contacts;
+          const st = Array.isArray(d.pipeline_stages) ? d.pipeline_stages[0] : d.pipeline_stages;
+          const scoreStr = c?.lead_score ? `${c.lead_score}%` : '—';
+          const remark = d.notes ? ` — ${d.notes.replace(/\s+/g, ' ').slice(0, 75)}` : '';
+          return `• [${st?.name || 'Demo'} | ${scoreStr}] ${d.title || c?.name || 'Student'} (${c?.phone || 'no phone'})${remark}`;
+        });
+        await sendTelegramMessage(
+          `🔥 Pending Enrollment Follow-ups (24h+ since demo, awaiting Enrolled/Lost):\n${decisionLines.join('\n')}`,
+        );
+      }
     } catch (fErr) {
       console.error('[daily-demo-checkin] followup alert error:', fErr);
     }

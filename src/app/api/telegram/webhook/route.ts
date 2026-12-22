@@ -24,6 +24,12 @@ import { updateLeadTemperature } from '@/lib/ai/actions/tag-service';
 interface TelegramMessage {
   message_id?: number;
   chat?: { id?: number | string };
+  from?: {
+    id?: number;
+    first_name?: string;
+    last_name?: string;
+    username?: string;
+  };
   text?: string;
   reply_to_message?: {
     text?: string;
@@ -873,11 +879,22 @@ export async function POST(request: Request) {
             .select('name')
             .eq('account_id', accountId);
           const teacherNames = (allTeachers ?? []).map((t) => t.name).filter(Boolean);
+          const rawSenderName =
+            [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ').trim() ||
+            msg.from?.username ||
+            '';
+          const senderMatchedTeacher = rawSenderName
+            ? teacherNames.find((n) =>
+                rawSenderName.toLowerCase().includes(n.toLowerCase().split(' ')[0]) ||
+                n.toLowerCase().includes(rawSenderName.toLowerCase().split(' ')[0])
+              ) || rawSenderName
+            : null;
           const matchedTeacher =
             teacherNames.find((n) =>
               trimmedText.toLowerCase().includes(n.toLowerCase().split(' ')[0])
             ) ||
             trimmedText.match(/\b(?:by|with|teacher|taken\s+by)\s+([a-z][a-z\s]{1,20})/i)?.[1]?.trim() ||
+            senderMatchedTeacher ||
             null;
 
           const auditUserId = await resolveAuditUserId(db, accountId);
@@ -977,7 +994,7 @@ export async function POST(request: Request) {
             await db
               .from('deals')
               .update({
-                notes: `${rating !== null ? `${rating * 10}% | ` : ''}${trimmedText.slice(0, 180)}`,
+                notes: `${rating !== null ? `${rating * 10}% | ` : ''}${matchedTeacher ? `By ${matchedTeacher} | ` : ''}${trimmedText.slice(0, 160)}`,
                 updated_at: nowIso,
               })
               .eq('account_id', accountId)
@@ -1521,6 +1538,23 @@ export async function POST(request: Request) {
                 }
 
                 const picked = Array.from(fbCandidates.values())[0];
+                const rawFbSender =
+                  [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ').trim() ||
+                  msg.from?.username ||
+                  '';
+                const { data: fbTeachers } = await db
+                  .from('team_teachers')
+                  .select('name')
+                  .eq('account_id', accountId);
+                const fbTeacherNames = (fbTeachers ?? []).map((t) => t.name).filter(Boolean);
+                const senderAsTeacher = rawFbSender
+                  ? fbTeacherNames.find(
+                      (n) =>
+                        rawFbSender.toLowerCase().includes(n.toLowerCase().split(' ')[0]) ||
+                        n.toLowerCase().includes(rawFbSender.toLowerCase().split(' ')[0])
+                    ) || rawFbSender
+                  : null;
+                const effectiveTeacher = fb.teacherName?.trim() || senderAsTeacher || null;
                 if (doneStage) {
                   const { data: existingDeal } = await db
                     .from('deals')
@@ -1546,7 +1580,7 @@ export async function POST(request: Request) {
                 }
 
                 await upsertContactCustomFields(db, accountId, picked.contactId, {
-                  'Assigned Teacher': fb.teacherName?.trim() || undefined,
+                  'Assigned Teacher': effectiveTeacher || undefined,
                   'ERP Status': 'Demo Done',
                 });
                 await applyStageTags(db, accountId, picked.contactId, 'Demo Done');
@@ -1555,7 +1589,7 @@ export async function POST(request: Request) {
                 await db.from('contacts').update({ lead_score: pct }).eq('id', picked.contactId);
 
                 try {
-                  const noteStr = `🎓 Demo Completed | Teacher: ${fb.teacherName || 'Team'} | Parent Rating: ${score}/10 (${pct}%)\nFeedback: ${fb.summary || trimmedText}`;
+                  const noteStr = `🎓 Demo Completed | Teacher: ${effectiveTeacher || 'Team'} | Parent Rating: ${score}/10 (${pct}%)\nFeedback: ${fb.summary || trimmedText}`;
                   await db.from('contact_notes').insert({
                     account_id: accountId,
                     contact_id: picked.contactId,
@@ -1566,7 +1600,7 @@ export async function POST(request: Request) {
                   await db
                     .from('deals')
                     .update({
-                      notes: `${pct}% ${temp.toUpperCase()} | ${fb.summary || trimmedText}`.slice(0, 220),
+                      notes: `${pct}% ${temp.toUpperCase()} | ${effectiveTeacher ? `By ${effectiveTeacher} | ` : ''}${fb.summary || trimmedText}`.slice(0, 220),
                       updated_at: new Date().toISOString(),
                     })
                     .eq('account_id', accountId)
@@ -1577,7 +1611,7 @@ export async function POST(request: Request) {
                 }
 
                 savedLines.push(
-                  `• ${picked.label} (${picked.phone || 'no phone'}): ${score}/10 (${pct}% ${temp.toUpperCase()}) — ${fb.summary || 'Saved'}`
+                  `• ${picked.label} (${picked.phone || 'no phone'}): ${score}/10 (${pct}% ${temp.toUpperCase()})${effectiveTeacher ? ` [Teacher: ${effectiveTeacher}]` : ''} — ${fb.summary || 'Saved'}`
                 );
               }
 

@@ -178,10 +178,65 @@ export async function GET(request: Request) {
     processed.push(label);
   }
 
+  // Also nudge teachers if a student DID join >= 60 mins ago but no Demo Done feedback has been logged yet
+  const feedbackNudges: string[] = [];
+  try {
+    const sixtyMinsAgo = now - 60 * 60 * 1000;
+    const { data: joinedDeals } = await db
+      .from('deals')
+      .select('id, account_id, contact_id, title, updated_at, pipeline_stages!inner(name)')
+      .eq('pipeline_stages.name', 'Demo Joined')
+      .gte('updated_at', twentyFourHoursAgoIso);
+
+    for (const jd of joinedDeals ?? []) {
+      if (!jd.contact_id || !jd.account_id) continue;
+      if (new Date(jd.updated_at).getTime() > sixtyMinsAgo) continue;
+
+      const [{ data: doneNote }, { data: prevNudge }, { data: c }] = await Promise.all([
+        db
+          .from('contact_notes')
+          .select('id')
+          .eq('contact_id', jd.contact_id)
+          .ilike('note_text', '%Demo Completed%')
+          .limit(1)
+          .maybeSingle(),
+        db
+          .from('ai_action_logs')
+          .select('id')
+          .eq('account_id', jd.account_id)
+          .eq('contact_id', jd.contact_id)
+          .eq('action', 'DEMO_FEEDBACK_NUDGE_SENT')
+          .gte('created_at', twentyFourHoursAgoIso)
+          .limit(1)
+          .maybeSingle(),
+        db.from('contacts').select('name, phone').eq('id', jd.contact_id).maybeSingle(),
+      ]);
+
+      if (doneNote?.id || prevNudge?.id) continue;
+
+      const studentLabel = jd.title || c?.name || c?.phone || 'Student';
+      await sendTelegramMessage(
+        `📝 Teacher Feedback Pending (joined 1h+ ago):\n• ${studentLabel} (${c?.phone || 'no phone'})\n\nReply to this message with:\n1. Who took the demo?\n2. Score out of 10 + parent review\n[LeadPilot Demo Feedback: ${jd.contact_id}] [acc:${jd.account_id}]`,
+      );
+      await db.from('ai_action_logs').insert({
+        account_id: jd.account_id,
+        contact_id: jd.contact_id,
+        action: 'DEMO_FEEDBACK_NUDGE_SENT',
+        source: 'cron',
+        details: { studentLabel },
+      });
+      feedbackNudges.push(studentLabel);
+    }
+  } catch (nudgeErr) {
+    console.error('[demo-no-show] feedback nudge error:', nudgeErr);
+  }
+
   return NextResponse.json({
     ok: true,
     checked: bookings?.length ?? 0,
     markedNotJoined: processed.length,
     students: processed,
+    feedbackNudgesSent: feedbackNudges.length,
+    feedbackNudges,
   });
 }
