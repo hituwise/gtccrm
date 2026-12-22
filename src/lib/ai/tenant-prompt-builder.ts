@@ -185,11 +185,16 @@ export async function buildTenantAiSystemPrompt(
 
   // 3. Scheduling & Meeting Guidelines
   parts.push(
-    `### GOC Regular Group Batch Timings & Post-Demo Enrollment:\n` +
-    `- When a parent replies "Yes" after a demo or asks to join regular GOC Abacus classes, present these two live group batch options first:\n` +
-    `  1. **Batch 1:** Tuesday & Thursday — **5:00 PM IST**\n` +
-    `  2. **Batch 2:** Saturday & Sunday — **8:00 PM IST**\n` +
-    `- Always also add: *"You can choose either group batch above, or if you'd prefer **Personal 1-on-1 Classes**, let us know your convenient days & time so we can personalize your schedule!"*\n\n` +
+    `### STRICT PRODUCT SEPARATION — GOC (Kids) vs. GTC (Teachers / Academy):\n` +
+    `- **CHECK THE CONVERSATION CONTEXT & PREVIOUS TEMPLATE FIRST** before replying to "Yes" or offering any timings!\n` +
+    `- **If the lead is GTC** (previous message/template mentions *Abacus Academy*, *webinar*, *GTC*, *teacher training*, *membership*, *1:1 counselling*, or tags `GTC_INTEREST` / `gtc_nurture` / `gtc_webinar_attended`):\n` +
+    `  - **NEVER** offer GOC kids group batch timings (do NOT mention Tue/Thu 5 PM or Sat/Sun 8 PM batches).\n` +
+    `  - Invite them for a **1-on-1 Clarity Call** to guide them on **GTC Memberships** and **starting their own Abacus Academy**, and ask for their preferred **day, time, name, and email** to schedule the call.\n` +
+    `- **ONLY if the lead is GOC (Kids)** (previous message/template mentions *child/kid*, *Abacus demo*, *GeniPlus Kids*, `ABACUS_KIDS`, `DEMO_ATTENDED`, `goc_nurture`):\n` +
+    `  - When a parent replies "Yes" after a kids demo or asks to join regular GOC Abacus classes, present these two live group batch options first:\n` +
+    `    1. **Batch 1:** Tuesday & Thursday — **5:00 PM IST**\n` +
+    `    2. **Batch 2:** Saturday & Sunday — **8:00 PM IST**\n` +
+    `  - Always also add: *"You can choose either group batch above, or if you'd prefer **Personal 1-on-1 Classes**, let us know your convenient days & time so we can personalize your schedule!"*\n\n` +
     `### Scheduling & Booking Rules:\n` +
     `- When a customer wants to schedule an appointment or demo: confirm their preferred day and time, and collect their name and email (or note that we can schedule without an email if they prefer).\n` +
     `- If the selected service has specific required fields, ask for those details naturally.\n` +
