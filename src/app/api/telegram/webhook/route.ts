@@ -15,8 +15,10 @@ import { findActiveBookingForContact } from '@/lib/calendar/booking-coordinator'
 import {
   applyStageTags,
   ensureStudentsPipeline,
+  syncStudentBookingToCalendar,
   upsertContactCustomFields,
 } from '@/lib/students/sync';
+import { parseBookingSlot } from '@/lib/calendar/date-parser';
 import { resolveAuditUserId } from '@/lib/api/v1/contacts';
 import { syncContactDealWithPaymentPlan } from '@/lib/payments/sync-deal';
 import { updateLeadTemperature } from '@/lib/ai/actions/tag-service';
@@ -749,8 +751,11 @@ export async function POST(request: Request) {
         return NextResponse.json({ ok: true });
       }
 
-      // Teacher attendance log: e.g. "Aarav joined demo at 6:00 pm with Pinal" or "joined demo: Aarav"
-      if (/\b(?:joined\s+(?:the\s+)?demo|demo\s+joined)\b/i.test(trimmedText)) {
+      // Teacher attendance log (single student): e.g. "Aarav joined demo at 6:00 pm with Pinal" or "joined demo: Aarav"
+      if (
+        /\b(?:joined\s+(?:the\s+)?demo|demo\s+joined)\b/i.test(trimmedText) &&
+        !/\b(?:demo\s*2|day\s*2|both)\b/i.test(trimmedText)
+      ) {
         try {
           void sendTelegramTyping(String(msg.chat.id));
           const teacherMatch = trimmedText.match(
@@ -1386,36 +1391,53 @@ export async function POST(request: Request) {
           trimmedText
         );
 
-      // Natural-language teacher feedback detector (supports 1 or multiple students in one message):
-      // Catches messages like "Riblin achha kar rahi thi..." or multi-bullet lists with phone & score X/10
+      // Natural-language teacher feedback & multi-student attendance/Day-2 scheduler:
+      // Catches messages like:
+      // - "Duksha, kritika rahul Solanki 919958496810 ... both joined today and tomorrow 4:00 pm demo 2 with Hitendra"
+      // - "Navya (919468057267) -> in 7th std... score 7/10"
       if (aiConfig && trimmedText.length > 8 && !trimmedText.startsWith('/')) {
         try {
+          const { data: activeTeachersList } = await db
+            .from('team_teachers')
+            .select('name')
+            .eq('account_id', accountId)
+            .eq('is_active', true);
+          const knownTeacherNames = (activeTeachersList ?? []).map((t) => t.name).filter(Boolean);
+
           const fbRes = await generateReply({
             config: aiConfig,
             systemPrompt:
               'Classify an internal team Telegram message for an Abacus academy CRM. ' +
+              `Known active teachers: ${knownTeacherNames.join(', ') || 'Hitendra'}. ` +
               'Return ONLY valid JSON: ' +
-              '{"intent": "student_feedback" | "general_question", "entries": [{"studentName": string|null, "phoneLast10": string|null, "teacherName": string|null, "score1to10": number|null, "summary": string|null}]}. ' +
-              'Rules: Use "student_feedback" whenever a team member or teacher shares observations, demo performance, parent interest, level recommendation (e.g. zero level, level 1), or scores (e.g. 7/10, 9/10) for one or more students. ' +
-              'Extract EVERY student mentioned into the entries array (with their 10-digit phoneLast10 if present, stripping 91/+91). ' +
-              'If score1to10 is not explicitly stated, infer a realistic 1-10 conversion score from their tone (e.g. strong interest = 8, moderate = 6, low = 3).',
+              '{"intent": "attendance_and_schedule" | "student_feedback" | "general_question", ' +
+              '"teacherName": string|null, "joinedToday": boolean, "nextDemoText": string|null, ' +
+              '"entries": [{"childName": string|null, "parentName": string|null, "studentName": string|null, "phoneLast10": string|null, "teacherName": string|null, "score1to10": number|null, "summary": string|null}]}. ' +
+              'CRITICAL RULES:\n' +
+              '1. Use "attendance_and_schedule" when the team reports that 1+ students joined demo today / day 1 and/or schedules demo 2 / next slot (e.g. "tomorrow 4:00 pm").\n' +
+              '2. Use "student_feedback" when sharing demo performance, parent interest, level recommendation, or scores (e.g. 7/10).\n' +
+              '3. When two names appear before a phone number (e.g. "Duksha, kritika rahul Solanki 919958496810"), the FIRST is childName and the SECOND is parentName.\n' +
+              '4. NEVER invent or guess a teacherName! Set teacherName ONLY if a teacher name is explicitly written in the message; otherwise null.',
             messages: [{ role: 'user', content: trimmedText }],
           });
           const fbMatch = fbRes.text?.match(/\{[\s\S]*\}/);
           if (fbMatch) {
             const fbParsed = JSON.parse(fbMatch[0]) as {
               intent?: string;
+              teacherName?: string | null;
+              joinedToday?: boolean;
+              nextDemoText?: string | null;
               entries?: Array<{
+                childName?: string | null;
+                parentName?: string | null;
                 studentName?: string | null;
                 phoneLast10?: string | null;
                 teacherName?: string | null;
                 score1to10?: number | null;
                 summary?: string | null;
               }>;
-              // backward-compatible single fields
               studentName?: string | null;
               phoneLast10?: string | null;
-              teacherName?: string | null;
               score1to10?: number | null;
               summary?: string | null;
             };
@@ -1425,6 +1447,8 @@ export async function POST(request: Request) {
                 : fbParsed.studentName || fbParsed.phoneLast10
                   ? [
                       {
+                        childName: null,
+                        parentName: null,
                         studentName: fbParsed.studentName,
                         phoneLast10: fbParsed.phoneLast10,
                         teacherName: fbParsed.teacherName,
@@ -1433,6 +1457,175 @@ export async function POST(request: Request) {
                       },
                     ]
                   : [];
+
+            // A. Multi-student Attendance + Day-2 Demo Scheduling
+            if (fbParsed.intent === 'attendance_and_schedule' && fbEntries.length > 0) {
+              const auditUserId = await resolveAuditUserId(db, accountId);
+              const { pipelineId, stages } = await ensureStudentsPipeline(db, accountId, auditUserId);
+              const joinedStage = stages.find((s) => s.name === 'Demo Joined');
+              const rawSender =
+                [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ').trim() ||
+                msg.from?.username ||
+                '';
+              const senderMatched = rawSender
+                ? knownTeacherNames.find(
+                    (n) =>
+                      rawSender.toLowerCase().includes(n.toLowerCase().split(' ')[0]) ||
+                      n.toLowerCase().includes(rawSender.toLowerCase().split(' ')[0])
+                  ) || null
+                : null;
+              const explicitTeacher =
+                fbParsed.teacherName?.trim() ||
+                fbEntries.find((e) => e.teacherName)?.teacherName?.trim() ||
+                senderMatched ||
+                null;
+
+              let nextDemoDate: string | null = null;
+              let nextDemoTime: string | null = null;
+              if (fbParsed.nextDemoText?.trim()) {
+                const parsedNext = parseBookingSlot(
+                  fbParsed.nextDemoText.trim(),
+                  45,
+                  new Date(),
+                  'Asia/Kolkata'
+                );
+                const d = new Date(parsedNext.startTime);
+                nextDemoDate = new Intl.DateTimeFormat('en-CA', {
+                  timeZone: 'Asia/Kolkata',
+                  year: 'numeric',
+                  month: '2-digit',
+                  day: '2-digit',
+                }).format(d);
+                nextDemoTime = new Intl.DateTimeFormat('en-US', {
+                  timeZone: 'Asia/Kolkata',
+                  hour: 'numeric',
+                  minute: '2-digit',
+                  hour12: true,
+                }).format(d);
+              }
+
+              const outLines: string[] = [];
+              const nowIso = new Date().toISOString();
+
+              for (const ent of fbEntries) {
+                const p10 = ent.phoneLast10?.replace(/\D/g, '').slice(-10) || '';
+                const childQ = ent.childName?.trim() || '';
+                const parentQ = ent.parentName?.trim() || ent.studentName?.trim() || '';
+
+                let contactRow: { id: string; name: string | null; phone: string | null } | null = null;
+                if (p10.length === 10) {
+                  const { data: ph } = await db
+                    .from('contacts')
+                    .select('id, name, phone')
+                    .eq('account_id', accountId)
+                    .ilike('phone', `%${p10}%`)
+                    .limit(1)
+                    .maybeSingle();
+                  contactRow = ph;
+                }
+                if (!contactRow && (childQ || parentQ)) {
+                  const q = childQ || parentQ;
+                  const { data: dh } = await db
+                    .from('deals')
+                    .select('contact_id')
+                    .eq('account_id', accountId)
+                    .eq('pipeline_id', pipelineId)
+                    .ilike('title', `%${q}%`)
+                    .limit(1)
+                    .maybeSingle();
+                  if (dh?.contact_id) {
+                    const { data: ch } = await db
+                      .from('contacts')
+                      .select('id, name, phone')
+                      .eq('id', dh.contact_id)
+                      .maybeSingle();
+                    contactRow = ch;
+                  } else {
+                    const { data: ch } = await db
+                      .from('contacts')
+                      .select('id, name, phone')
+                      .eq('account_id', accountId)
+                      .ilike('name', `%${q}%`)
+                      .limit(1)
+                      .maybeSingle();
+                    contactRow = ch;
+                  }
+                }
+
+                if (!contactRow) {
+                  outLines.push(`⚠️ Not found: ${childQ || parentQ || p10}`);
+                  continue;
+                }
+
+                const { data: existingDeal } = await db
+                  .from('deals')
+                  .select('id')
+                  .eq('account_id', accountId)
+                  .eq('pipeline_id', pipelineId)
+                  .eq('contact_id', contactRow.id)
+                  .limit(1)
+                  .maybeSingle();
+
+                if (existingDeal?.id) {
+                  await db
+                    .from('deals')
+                    .update({
+                      ...(joinedStage && fbParsed.joinedToday !== false ? { stage_id: joinedStage.id } : {}),
+                      ...(childQ ? { title: childQ } : {}),
+                      notes: `Joined Day 1${explicitTeacher ? ` with ${explicitTeacher}` : ''}${nextDemoDate ? ` | Demo 2: ${nextDemoDate} ${nextDemoTime}` : ''}`,
+                      updated_at: nowIso,
+                    })
+                    .eq('id', existingDeal.id);
+                }
+
+                await upsertContactCustomFields(db, accountId, contactRow.id, {
+                  'Child Name': childQ || undefined,
+                  'Demo Joined At': fbParsed.joinedToday !== false ? nowIso : undefined,
+                  'Assigned Teacher': explicitTeacher || undefined,
+                  'Demo Date': nextDemoDate || undefined,
+                  'Demo Time': nextDemoTime || undefined,
+                  'ERP Status': 'Demo Joined',
+                });
+
+                if (fbParsed.joinedToday !== false) {
+                  await applyStageTags(db, accountId, contactRow.id, 'Demo Joined');
+                }
+
+                if (nextDemoDate && nextDemoTime) {
+                  await syncStudentBookingToCalendar({
+                    db,
+                    accountId,
+                    userId: auditUserId,
+                    contactId: contactRow.id,
+                    demoDate: nextDemoDate,
+                    demoTime: nextDemoTime,
+                    assignedTeacher: explicitTeacher,
+                  });
+                }
+
+                try {
+                  await db.from('contact_notes').insert({
+                    account_id: accountId,
+                    contact_id: contactRow.id,
+                    user_id: auditUserId,
+                    author_type: 'agent',
+                    note_text: `✅ Joined Day 1 Demo${explicitTeacher ? ` (Teacher: ${explicitTeacher})` : ''}${nextDemoDate ? ` | Day 2 scheduled: ${nextDemoDate} at ${nextDemoTime}` : ''}`,
+                  });
+                } catch {
+                  // best-effort
+                }
+
+                outLines.push(
+                  `• ${childQ || contactRow.name} (Parent: ${contactRow.name || parentQ}, ${contactRow.phone || p10})${explicitTeacher ? ` | Teacher: ${explicitTeacher}` : ''}${nextDemoDate ? ` | Demo 2: ${nextDemoDate} ${nextDemoTime}` : ''}`
+                );
+              }
+
+              await sendTelegramMessage(
+                `✅ Attendance & Schedule Saved:\n${outLines.join('\n')}`,
+                String(msg.chat.id)
+              );
+              return NextResponse.json({ ok: true });
+            }
 
             if (fbParsed.intent === 'student_feedback' && fbEntries.length > 0) {
               const auditUserId = await resolveAuditUserId(db, accountId);
@@ -1648,18 +1841,13 @@ export async function POST(request: Request) {
         : '';
 
       const telegramPrompt =
-        `You are LeadPilot, the internal AI operations assistant for Hitendra and the GeniPlus team (Pinal, Shruti, Tejaswi) inside their private Telegram group.\n` +
+        `You are LeadPilot, the internal AI operations assistant for Hitendra and the GeniPlus team inside their private Telegram group.\n` +
         `CRITICAL RULES:\n` +
         `1. You are ONLY talking to the INTERNAL TEAM — NEVER treat the speaker as a parent, teacher-lead, or customer.\n` +
         `2. NEVER ask the team member to book a demo, NEVER ask for their name, child's name, email, or preferred slot.\n` +
-        `3. Answer concisely in clear English/Hinglish using the [KNOWLEDGE BASE] and [LIVE LEADPILOT DATA FOR TODAY (IST)].\n` +
-        `4. If the team wants to:\n` +
-        `   - Check today's leads/demos -> /today\n` +
-        `   - Send live reminder for a slot -> "demo for 5:00 PM send live reminder"\n` +
-        `   - Log attendance -> "<Name> joined demo at 6:00 PM with <Teacher>"\n` +
-        `   - Log demo completion & rating -> "demo done for <Name> by <Teacher>, 8/10"\n` +
-        `   - Set today's group demo timing -> "today group demo 5:00 PM with Pinal"\n` +
-        `   - Propose a slot to a specific lead -> swipe-reply to that lead's Telegram alert.\n` +
+        `3. NEVER pretend or claim that you logged attendance, booked a demo, updated a teacher, or recorded a payment — you are a Q&A assistant here. If the user wanted to log something and it reached you, ask them to include the student's name and 10-digit WhatsApp number.\n` +
+        `4. NEVER invent a teacher name (only mention teachers actually present in [LIVE LEADPILOT DATA FOR TODAY (IST)]).\n` +
+        `5. Answer concisely in clear English/Hinglish using the [KNOWLEDGE BASE] and [LIVE LEADPILOT DATA FOR TODAY (IST)].\n` +
         `${kbSection}${liveSection}`;
 
       const result = await generateReply({
