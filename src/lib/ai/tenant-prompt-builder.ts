@@ -121,6 +121,29 @@ export async function buildTenantAiSystemPrompt(
       const todayDay = fmtDay(now);
       const tomorrowDay = fmtDay(tomorrow);
 
+      // Compute current IST minutes since midnight so we pre-filter passed slots in code
+      // rather than asking the LLM to do AM/PM time math.
+      const istParts = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'Asia/Kolkata',
+        hour: 'numeric',
+        minute: 'numeric',
+        hour12: false,
+      }).formatToParts(now);
+      const nowIstHour = parseInt(istParts.find((p) => p.type === 'hour')?.value || '0', 10) % 24;
+      const nowIstMin = parseInt(istParts.find((p) => p.type === 'minute')?.value || '0', 10);
+      const nowTotalMins = nowIstHour * 60 + nowIstMin;
+
+      const parseSlotMins = (s: string): number | null => {
+        const m = s.trim().match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)$/i);
+        if (!m) return null;
+        let h = parseInt(m[1], 10);
+        const min = m[2] ? parseInt(m[2], 10) : 0;
+        const mer = m[3].toLowerCase();
+        if (mer === 'pm' && h < 12) h += 12;
+        if (mer === 'am' && h === 12) h = 0;
+        return h * 60 + min;
+      };
+
       const lines = teachers.map((t) => {
         const daySlots =
           t.day_slots && typeof t.day_slots === 'object' && !Array.isArray(t.day_slots)
@@ -131,9 +154,17 @@ export async function buildTenantAiSystemPrompt(
           const scheduleStr = Object.entries(daySlots)
             .map(([day, slots]) => `${day}: ${(slots || []).join(', ')}`)
             .join(' | ');
-          const todaySlots = daySlots[todayDay]?.join(', ') || 'Not available today';
+          const rawToday = daySlots[todayDay] || [];
+          const upcomingToday = rawToday.filter((slot) => {
+            const mins = parseSlotMins(slot);
+            return mins === null || mins > nowTotalMins + 15;
+          });
+          const todaySlots =
+            upcomingToday.length > 0
+              ? upcomingToday.join(', ')
+              : 'No remaining slots today';
           const tomorrowSlots = daySlots[tomorrowDay]?.join(', ') || 'Not available tomorrow';
-          return `- **${t.name}** (${t.program}): Today (${todayDay}): ${todaySlots} | Tomorrow (${tomorrowDay}): ${tomorrowSlots} | Weekly: ${scheduleStr}${t.notes ? ` (${t.notes})` : ''}`;
+          return `- **${t.name}** (${t.program}): Upcoming Today (${todayDay}): ${todaySlots} | Tomorrow (${tomorrowDay}): ${tomorrowSlots} | Weekly: ${scheduleStr}${t.notes ? ` (${t.notes})` : ''}`;
         }
         const days = Array.isArray(t.weekly_days) ? t.weekly_days.join(', ') : 'Mon-Sat';
         const slots = Array.isArray(t.daily_slots) ? t.daily_slots.join(', ') : '';
@@ -142,7 +173,7 @@ export async function buildTenantAiSystemPrompt(
       parts.push(
         `### Team & Teacher Demo Availability (Course-Aligned & Day-Wise, Current IST Time: ${todayDay} ${fmtTime(now)}):\n` +
         `- Match the customer's discussion/course (GOC, GTC, or custom product) to the teacher(s) assigned to that product (or BOTH), and share the matching teacher/batch timings first.\n` +
-        `- Check the teacher's day-wise timings for Today (${todayDay}) and Tomorrow (${tomorrowDay}). NEVER offer a slot whose time has already passed today.\n` +
+        `- The "Upcoming Today (${todayDay})" list above is ALREADY filtered to future slots — every slot listed under "Upcoming Today" is valid and available right now; NEVER claim an "Upcoming Today" slot has already passed.\n` +
         `- Always also let the parent/lead know: if these batch timings don't suit them, they can share their own convenient day and time for a **personal 1-to-1 demo**, and we will arrange it.\n` +
         `- If the customer asks for a custom 1-to-1 time outside the listed teacher timings, confirm you are checking with the team and output ${HANDOFF_SENTINEL} so our team can approve/assign a teacher on Telegram. NEVER invent a fake slot.\n` +
         lines.join('\n')
