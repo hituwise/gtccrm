@@ -22,7 +22,7 @@ export type StudentStageName = (typeof STUDENT_STAGES)[number]['name'];
 const STAGE_TAGS: Record<string, string[]> = {
   'New Lead': ['goc_nurture'],
   'Demo Booked': ['DEMO_BOOKED'],
-  'Demo Joined': ['DEMO_ATTENDED'],
+  'Demo Joined': [],
   'Demo Done': ['DEMO_ATTENDED', 'ENROLLMENT_INTEREST'],
   'Demo Not Joined': ['DEMO_NOT_JOINED', 'FOLLOW_UP_REQUIRED'],
   Enrolled: ['goc_enrolled'],
