@@ -910,13 +910,12 @@ export async function POST(request: Request) {
         return NextResponse.json({ ok: true });
       }
 
-      // Demo completion & parent rating (out of 10):
-      // Either swipe-reply to "[LeadPilot Demo Feedback: <contactId>]" or post "demo done for Aarav by Pinal, 8/10"
+      // Demo completion & parent rating (out of 10) via swipe-reply to "[LeadPilot Demo Feedback: <contactId>]".
+      // Free-text "demo done ..." messages fall through to the AI classifier below for accurate phone/name/teacher extraction.
       const feedbackTagMatch = (msg.reply_to_message?.text || '').match(
         /\[LeadPilot Demo Feedback:\s*([a-f0-9-]+)\]/i
       );
-      const isDirectDemoDone = /\bdemo\s+(?:done|completed|finished|over)\b/i.test(trimmedText);
-      if (feedbackTagMatch || isDirectDemoDone) {
+      if (feedbackTagMatch) {
         try {
           void sendTelegramTyping(String(msg.chat.id));
           const ratingMatch =
@@ -1462,7 +1461,7 @@ export async function POST(request: Request) {
               '1. Use "attendance_and_schedule" when the team reports that 1+ students joined demo today / day 1 and/or schedules demo 2 / next slot (e.g. "tomorrow 4:00 pm").\n' +
               '2. Use "student_feedback" when sharing demo performance, parent interest, level recommendation, or scores (e.g. 7/10).\n' +
               '3. When two names appear before a phone number (e.g. "Duksha, kritika rahul Solanki 919958496810"), the FIRST is childName and the SECOND is parentName.\n' +
-              '4. NEVER invent or guess a teacherName! Set teacherName ONLY if a teacher name is explicitly written in the message; otherwise null.',
+              '4. Match any teacher name (even with minor typos like "Tejswi") to the closest name in Known active teachers. NEVER invent a teacherName if none is mentioned; set null.',
             messages: [{ role: 'user', content: trimmedText }],
           });
           const fbMatch = fbRes.text?.match(/\{[\s\S]*\}/);
