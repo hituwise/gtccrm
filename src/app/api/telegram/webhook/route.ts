@@ -1678,9 +1678,13 @@ export async function POST(request: Request) {
 
               const savedLines: string[] = [];
               const missingLines: string[] = [];
+              const regexPhones10 = Array.from(
+                trimmedText.matchAll(/(?:\+?91[\s-]?)?([6-9]\d{9})\b/g)
+              ).map((m) => m[1]);
 
-              for (const fb of fbEntries) {
-                if (!fb.studentName && !fb.phoneLast10) continue;
+              for (let idx = 0; idx < fbEntries.length; idx++) {
+                const fb = fbEntries[idx];
+                if (!fb.studentName && !fb.phoneLast10 && !regexPhones10[idx]) continue;
                 const score =
                   typeof fb.score1to10 === 'number' && fb.score1to10 >= 1 && fb.score1to10 <= 10
                     ? Math.round(fb.score1to10)
@@ -1689,7 +1693,11 @@ export async function POST(request: Request) {
 
                 type FbCandidate = { contactId: string; label: string; phone: string };
                 const fbCandidates = new Map<string, FbCandidate>();
-                const cleanPhone10 = fb.phoneLast10?.replace(/\D/g, '').slice(-10) || null;
+                const llmPhoneDigits = fb.phoneLast10?.replace(/\D/g, '') || '';
+                const cleanPhone10 =
+                  llmPhoneDigits.length >= 10
+                    ? llmPhoneDigits.slice(-10)
+                    : regexPhones10[idx] || (fbEntries.length === 1 ? regexPhones10[0] : null) || null;
 
                 if (cleanPhone10 && cleanPhone10.length === 10) {
                   const { data: pHits } = await db
