@@ -481,7 +481,7 @@ export default function StudentsPage() {
           ? {
               contact_id: demoModalStudent.contactId,
               message_type: "text",
-              content_text: `Hi ${demoModalStudent.parentName || "Parent"}, ${childName}'s Live Abacus Demo Class is scheduled for ${demoForm.demoDate} at ${demoForm.demoTime}${demoForm.assignedTeacher ? ` with ${demoForm.assignedTeacher}` : ""}.\n\nJoin live here: ${joinUrl}`,
+              content_text: `🎉 *Demo Class Confirmed!*\n\nHi ${demoModalStudent.parentName || "Parent"}, ${childName}'s Free 1-on-1 Abacus Demo Class is confirmed for *${demoForm.demoDate} at ${demoForm.demoTime} IST*${demoForm.assignedTeacher ? ` with ${demoForm.assignedTeacher}` : ""}.\n\n🔗 Your joining link (use at class time): ${joinUrl}\n\nSee you there! 😊`,
             }
           : chosenTemplate === "goc_class_reminder_dbc"
             ? {
