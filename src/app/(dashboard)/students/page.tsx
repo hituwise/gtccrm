@@ -114,6 +114,7 @@ interface StudentItem {
 type QuickFilter =
   | "All"
   | "TodayLeads"
+  | "NoDateOrNotJoined"
   | "DemoToday"
   | "DemoTomorrow"
   | "UpcomingDemos"
@@ -143,6 +144,19 @@ export default function StudentsPage() {
   const [viewMode, setViewMode] = useState<"normal" | "kanban">("normal");
   const [filter, setFilter] = useState<QuickFilter>("All");
   const [sortBy, setSortBy] = useState<"recent" | "demo_date" | "name">("recent");
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkModalOpen, setBulkModalOpen] = useState(false);
+  const [bulkSaving, setBulkSaving] = useState(false);
+  const [bulkForm, setBulkForm] = useState({
+    demoDate: ymdToday(0),
+    demoTime: "5:00 PM",
+    assignedTeacher: "",
+    reminderMode: "goc_class_reminder_dbc" as
+      | "none"
+      | "text"
+      | "goc_class_reminder_dbc"
+      | "goc_class_live",
+  });
   const [teacherFilter, setTeacherFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
 
@@ -211,6 +225,12 @@ export default function StudentsPage() {
     (item: StudentItem, f: QuickFilter): boolean => {
       if (f === "All") return true;
       if (f === "TodayLeads") return (item.createdAt || "").slice(0, 10) === todayStr;
+      if (f === "NoDateOrNotJoined")
+        return (
+          !item.demoDate ||
+          item.stage === "New Lead" ||
+          item.stage === "Demo Not Joined"
+        );
       if (f === "DemoToday") return item.demoDate === todayStr;
       if (f === "DemoTomorrow") return item.demoDate === tomorrowStr;
       if (f === "UpcomingDemos")
@@ -234,6 +254,7 @@ export default function StudentsPage() {
     const keys: QuickFilter[] = [
       "All",
       "TodayLeads",
+      "NoDateOrNotJoined",
       "DemoToday",
       "DemoTomorrow",
       "UpcomingDemos",
@@ -349,6 +370,64 @@ export default function StudentsPage() {
       );
     } catch {
       toast.error("Could not save follow-up date");
+    }
+  }
+
+  function toggleSelectOne(id: string) {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  }
+
+  function toggleSelectAllFiltered() {
+    const filteredIds = filtered.map((s) => s.id);
+    const allSelected =
+      filteredIds.length > 0 &&
+      filteredIds.every((id) => selectedIds.includes(id));
+    if (allSelected) {
+      setSelectedIds((prev) => prev.filter((id) => !filteredIds.includes(id)));
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...filteredIds])));
+    }
+  }
+
+  async function handleBulkDemoSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (selectedIds.length === 0) return;
+    setBulkSaving(true);
+    try {
+      const res = await fetch("/api/students/bulk-demo", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          studentIds: selectedIds,
+          demoDate: bulkForm.demoDate,
+          demoTime: bulkForm.demoTime,
+          assignedTeacher: bulkForm.assignedTeacher,
+          reminderMode: bulkForm.reminderMode,
+        }),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        updatedCount?: number;
+        sentCount?: number;
+        failedCount?: number;
+      };
+      if (!res.ok) throw new Error(data.error || "Bulk booking failed");
+      const msg =
+        bulkForm.reminderMode === "none"
+          ? `Booked demo for ${data.updatedCount ?? selectedIds.length} students`
+          : `Booked ${data.updatedCount ?? selectedIds.length} demos & sent ${
+              data.sentCount ?? 0
+            } reminders${data.failedCount ? ` (${data.failedCount} failed)` : ""}`;
+      toast.success(msg);
+      setBulkModalOpen(false);
+      setSelectedIds([]);
+      await loadStudents();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Bulk booking failed");
+    } finally {
+      setBulkSaving(false);
     }
   }
 
@@ -708,6 +787,7 @@ export default function StudentsPage() {
           [
             { key: "All", label: "All" },
             { key: "TodayLeads", label: "⚡ Today's Leads" },
+            { key: "NoDateOrNotJoined", label: "🕒 No Date / Not Joined" },
             { key: "DemoToday", label: "🎯 Demo Today" },
             { key: "DemoTomorrow", label: "🗓️ Demo Tomorrow" },
             { key: "UpcomingDemos", label: "🚀 Upcoming Demos" },
@@ -926,41 +1006,89 @@ export default function StudentsPage() {
           })}
         </div>
       ) : (
-        <div className="overflow-x-auto rounded-lg border border-border bg-card">
-          <table className="w-full text-left text-sm">
-            <thead className="border-b border-border bg-muted/40 text-xs uppercase text-muted-foreground">
-              <tr>
-                <th className="px-4 py-3">Child, City & Tags</th>
-                <th className="px-4 py-3">Parent & WhatsApp</th>
-                <th className="px-4 py-3">Demo & Teacher</th>
-                <th className="px-4 py-3">Stage</th>
-                <th className="px-4 py-3">Team Remarks</th>
-                <th className="px-4 py-3 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border">
-              {loading ? (
+        <div className="space-y-3">
+          {selectedIds.length > 0 ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/30 bg-primary/5 px-4 py-2.5 text-sm">
+              <span className="font-medium">
+                {selectedIds.length} student{selectedIds.length === 1 ? "" : "s"} selected
+              </span>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => setBulkModalOpen(true)}
+                >
+                  <Calendar className="mr-1.5 h-3.5 w-3.5" />
+                  Set Demo Date, Time &amp; Send Reminder
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setSelectedIds([])}
+                >
+                  Clear
+                </Button>
+              </div>
+            </div>
+          ) : null}
+
+          <div className="overflow-x-auto rounded-lg border border-border bg-card">
+            <table className="w-full text-left text-sm">
+              <thead className="border-b border-border bg-muted/40 text-xs uppercase text-muted-foreground">
                 <tr>
-                  <td
-                    colSpan={6}
-                    className="px-4 py-8 text-center text-muted-foreground"
-                  >
-                    Loading students...
-                  </td>
+                  <th className="w-10 px-3 py-3">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all filtered students"
+                      className="h-4 w-4 rounded border-border accent-primary"
+                      checked={
+                        filtered.length > 0 &&
+                        filtered.every((s) => selectedIds.includes(s.id))
+                      }
+                      onChange={toggleSelectAllFiltered}
+                    />
+                  </th>
+                  <th className="px-4 py-3">Child, City &amp; Tags</th>
+                  <th className="px-4 py-3">Parent &amp; WhatsApp</th>
+                  <th className="px-4 py-3">Demo &amp; Teacher</th>
+                  <th className="px-4 py-3">Stage</th>
+                  <th className="px-4 py-3">Team Remarks</th>
+                  <th className="px-4 py-3 text-right">Actions</th>
                 </tr>
-              ) : filtered.length === 0 ? (
-                <tr>
-                  <td
-                    colSpan={6}
-                    className="px-4 py-8 text-center text-muted-foreground"
-                  >
-                    No students match this filter.
-                  </td>
-                </tr>
-              ) : (
-                filtered.map((s) => (
-                  <tr key={s.id} className="hover:bg-muted/20">
-                    <td className="px-4 py-3">
+              </thead>
+              <tbody className="divide-y divide-border">
+                {loading ? (
+                  <tr>
+                    <td
+                      colSpan={7}
+                      className="px-4 py-8 text-center text-muted-foreground"
+                    >
+                      Loading students...
+                    </td>
+                  </tr>
+                ) : filtered.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={7}
+                      className="px-4 py-8 text-center text-muted-foreground"
+                    >
+                      No students match this filter.
+                    </td>
+                  </tr>
+                ) : (
+                  filtered.map((s) => (
+                    <tr key={s.id} className="hover:bg-muted/20">
+                      <td className="px-3 py-3 align-top">
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${s.childName || s.title}`}
+                          className="mt-1 h-4 w-4 rounded border-border accent-primary"
+                          checked={selectedIds.includes(s.id)}
+                          onChange={() => toggleSelectOne(s.id)}
+                        />
+                      </td>
+                      <td className="px-4 py-3">
                       <div className="flex items-center gap-1.5 font-medium text-foreground">
                         <span>{s.childName || s.title}</span>
                         {s.childAge ? (
@@ -1165,6 +1293,7 @@ export default function StudentsPage() {
             </tbody>
           </table>
         </div>
+        </div>
       )}
 
       {/* Book Demo & Trackable Join Link Modal */}
@@ -1330,6 +1459,116 @@ export default function StudentsPage() {
               </div>
             </div>
           ) : null}
+        </DialogContent>
+      </Dialog>
+
+      {/* Bulk Book Demo & Send Reminder Modal */}
+      <Dialog open={bulkModalOpen} onOpenChange={setBulkModalOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              Bulk Book Demo &amp; Send Reminder ({selectedIds.length})
+            </DialogTitle>
+          </DialogHeader>
+          <form onSubmit={handleBulkDemoSubmit} className="space-y-3">
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <Label>Demo Date</Label>
+                <Input
+                  type="date"
+                  required
+                  value={bulkForm.demoDate}
+                  onChange={(e) =>
+                    setBulkForm({ ...bulkForm, demoDate: e.target.value })
+                  }
+                />
+              </div>
+              <div>
+                <Label>Demo Time</Label>
+                <Input
+                  required
+                  value={bulkForm.demoTime}
+                  onChange={(e) =>
+                    setBulkForm({ ...bulkForm, demoTime: e.target.value })
+                  }
+                  placeholder="5:00 PM"
+                />
+              </div>
+            </div>
+
+            <div>
+              <Label>Assign Teacher</Label>
+              <Select
+                value={bulkForm.assignedTeacher || "__none__"}
+                onValueChange={(v) =>
+                  setBulkForm({
+                    ...bulkForm,
+                    assignedTeacher: !v || v === "__none__" ? "" : v,
+                  })
+                }
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="Select teacher" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__none__">Unassigned</SelectItem>
+                  {teachers.map((t) => (
+                    <SelectItem key={t.id} value={t.name}>
+                      {t.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div>
+              <Label>WhatsApp Reminder</Label>
+              <Select
+                value={bulkForm.reminderMode}
+                onValueChange={(v) =>
+                  setBulkForm({
+                    ...bulkForm,
+                    reminderMode: v as typeof bulkForm.reminderMode,
+                  })
+                }
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="goc_class_reminder_dbc">
+                    Template: goc_class_reminder_dbc (Demo Confirmation)
+                  </SelectItem>
+                  <SelectItem value="goc_class_live">
+                    Template: goc_class_live (Live Class Reminder)
+                  </SelectItem>
+                  <SelectItem value="text">
+                    24h Freeform Text (with Join Link)
+                  </SelectItem>
+                  <SelectItem value="none">
+                    No WhatsApp Reminder (Book Only)
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setBulkModalOpen(false)}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" disabled={bulkSaving}>
+                {bulkSaving
+                  ? "Applying..."
+                  : `Apply to ${selectedIds.length} Student${
+                      selectedIds.length === 1 ? "" : "s"
+                    }`}
+              </Button>
+            </div>
+          </form>
         </DialogContent>
       </Dialog>
 
