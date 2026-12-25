@@ -1,4 +1,4 @@
-import { NextResponse } from 'next/server';
+import { after, NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/automations/admin-client';
 import { loadAiConfig } from '@/lib/ai/config';
 import { generateReply } from '@/lib/ai/generate';
@@ -68,16 +68,28 @@ function isAllowedChat(chatId: string | number | undefined): boolean {
   return allowed.length === 0 || allowed.includes(String(chatId));
 }
 
+const RECENT_UPDATE_TTL_MS = 10 * 60 * 1000;
+const recentTelegramUpdateIds = new Map<number, number>();
+
+function isDuplicateTelegramUpdate(updateId: number): boolean {
+  const now = Date.now();
+  for (const [id, ts] of recentTelegramUpdateIds.entries()) {
+    if (now - ts > RECENT_UPDATE_TTL_MS) {
+      recentTelegramUpdateIds.delete(id);
+    }
+  }
+  if (recentTelegramUpdateIds.has(updateId)) {
+    return true;
+  }
+  recentTelegramUpdateIds.set(updateId, now);
+  return false;
+}
+
 /**
  * POST /api/telegram/webhook
  *
- * Handles:
- * 1. Inline button callbacks (`approve:<convId>` / `disapprove:<convId>`).
- * 2. Replies to Booking alerts (`[acc:...] [conv:...]`) -> crafts & sends
- *    a WhatsApp message to the lead (e.g. proposing an alternate time
- *    like `6:30`) without asking the team for credentials/email.
- * 3. Replies to AI Handoff alerts (or `kb: ...`) -> saves Q&A to KB.
- * 4. Direct messages -> admin assistant powered by LeadPilot OpenAI + KB.
+ * Immediately acknowledges Telegram with 200 OK and processes updates in `after()`
+ * so slow WhatsApp/LLM operations never trigger Telegram webhook retries.
  */
 export async function POST(request: Request) {
   const expectedSecret = process.env.TELEGRAM_WEBHOOK_SECRET;
@@ -89,9 +101,40 @@ export async function POST(request: Request) {
   }
 
   const update = (await request.json().catch(() => null)) as {
+    update_id?: number;
     message?: TelegramMessage;
     callback_query?: TelegramCallbackQuery;
   } | null;
+
+  if (!update) {
+    return NextResponse.json({ ok: true });
+  }
+
+  if (
+    typeof update.update_id === 'number' &&
+    isDuplicateTelegramUpdate(update.update_id)
+  ) {
+    return NextResponse.json({ ok: true, deduped: true });
+  }
+
+  after(async () => {
+    try {
+      await processTelegramUpdate(update);
+    } catch (err) {
+      console.error('[telegram/webhook] background processing error:', err);
+    }
+  });
+
+  return NextResponse.json({ ok: true });
+}
+
+async function processTelegramUpdate(
+  update: {
+    update_id?: number;
+    message?: TelegramMessage;
+    callback_query?: TelegramCallbackQuery;
+  } | null
+) {
 
   // 1. Handle Approve / Disapprove inline button clicks
   if (update?.callback_query) {
@@ -762,6 +805,22 @@ export async function POST(request: Request) {
             const joinUrl = joinToken
               ? `https://leadpilot.mhitendra.in/d/${joinToken}`
               : 'https://leadpilot.mhitendra.in/join-demo';
+
+            const thirtyMinsAgoIso = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+            const { data: recentLive } = await db
+              .from('messages')
+              .select('id')
+              .eq('conversation_id', convId)
+              .eq('sender_type', 'agent')
+              .eq('template_name', 'goc_class_live')
+              .gte('created_at', thirtyMinsAgoIso)
+              .limit(1)
+              .maybeSingle();
+
+            if (recentLive?.id) {
+              skippedList.push(`${childName} (live reminder already sent <30m ago)`);
+              continue;
+            }
 
             try {
               await sendMessageToConversation(db, accountId, {
