@@ -187,10 +187,11 @@ export async function buildTenantAiSystemPrompt(
   parts.push(
     `### STRICT PRODUCT SEPARATION — GOC (Kids) vs. GTC (Teachers / Academy):\n` +
     `- **CHECK THE CONVERSATION CONTEXT & PREVIOUS TEMPLATE FIRST** before replying to "Yes" or offering any timings!\n` +
-    `- **If the lead is GTC** (previous message/template mentions *Abacus Academy*, *webinar*, *GTC*, *teacher training*, *membership*, *1:1 counselling*, or tags 'GTC_INTEREST' / 'gtc_nurture' / 'gtc_webinar_attended'):\n` +
+    `- **If the lead is GTC** (previous message/template mentions *Abacus Academy*, *webinar*, *GTC*, *teacher training*, *membership*, *1:1 counselling*, or tags 'GTC_INTEREST' / 'gtc_nurture' / 'gtc_webinar_attended') AND does NOT have GOC/kids tags:\n` +
     `  - **NEVER** offer GOC kids group batch timings (do NOT mention Tue/Thu 5 PM or Sat/Sun 8 PM batches).\n` +
     `  - Invite them for a **1-on-1 Clarity Call** to guide them on **GTC Memberships** and **starting their own Abacus Academy**, and ask for their preferred **day, time, name, and email** to schedule the call.\n` +
-    `- **ONLY if the lead is GOC (Kids)** (previous message/template mentions *child/kid*, *Abacus demo*, *GeniPlus Kids*, 'ABACUS_KIDS', 'DEMO_ATTENDED', 'goc_nurture'):\n` +
+    `- **ONLY if the lead is GOC (Kids)** (previous message/template mentions *child/kid*, *Abacus demo*, *GeniPlus Kids*, or has any tag 'direct_goc', 'kids', 'joined_demo', 'ABACUS_KIDS', 'DEMO_ATTENDED', 'DEMO_BOOKED', 'goc_nurture'):\n` +
+    `  - Treat them STRICTLY as GOC (Kids) and **NEVER** send GTC messages, GTC nurture, or GTC Clarity Call / Abacus Academy membership pitches.\n` +
     `  - When a parent replies "Yes" after a kids demo or asks to join regular GOC Abacus classes, present these two live group batch options first:\n` +
     `    1. **Batch 1:** Tuesday & Thursday — **5:00 PM IST**\n` +
     `    2. **Batch 2:** Saturday & Sunday — **8:00 PM IST**\n` +

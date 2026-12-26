@@ -31,6 +31,41 @@ export interface AddContactTagResult {
 export async function addContactTagAndDispatch(
   input: AddContactTagAndDispatchInput
 ): Promise<AddContactTagResult> {
+  const { data: targetTag } = await input.db
+    .from('tags')
+    .select('name')
+    .eq('id', input.tagId)
+    .maybeSingle();
+
+  const targetTagName = (targetTag?.name as string | undefined)?.trim() ?? '';
+  if (/^(?:gtc_nurture|gtc_interest|gtc_webinar)/i.test(targetTagName)) {
+    const { data: existingTags } = await input.db
+      .from('contact_tags')
+      .select('tags(name)')
+      .eq('contact_id', input.contactId);
+
+    const hasGocTag = ((existingTags ?? []) as Array<{
+      tags: { name?: string } | Array<{ name?: string }> | null;
+    }>).some((row) => {
+      const t = Array.isArray(row.tags) ? row.tags[0] : row.tags;
+      const name = (t?.name ?? '').trim().toLowerCase();
+      return (
+        name === 'direct_goc' ||
+        name === 'kids' ||
+        name === 'joined_demo' ||
+        name === 'goc_nurture' ||
+        name === 'goc_enrolled' ||
+        name === 'abacus_kids_interest' ||
+        name === 'demo_booked' ||
+        name === 'demo_attended'
+      );
+    });
+
+    if (hasGocTag) {
+      return { added: false, dispatched: false };
+    }
+  }
+
   const added = await addContactTagIfAbsent(input.db, {
     accountId: input.accountId,
     contactId: input.contactId,

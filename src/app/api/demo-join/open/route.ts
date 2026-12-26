@@ -4,6 +4,7 @@ import { supabaseAdmin } from '@/lib/automations/admin-client';
 import { normalizeSheetPhone } from '@/lib/sheets/phone';
 import {
   applyStageTags,
+  ensureContactHasTag,
   upsertContactCustomFields,
   upsertStudentFromExternal,
 } from '@/lib/students/sync';
@@ -77,6 +78,16 @@ export async function POST(request: Request) {
       timeZone: 'Asia/Kolkata',
     }).format(new Date());
 
+    const last10 = e164Phone.replace(/\D/g, '').slice(-10);
+    const { data: existingContact } = await admin
+      .from('contacts')
+      .select('id')
+      .eq('account_id', accountId)
+      .ilike('phone', `%${last10}`)
+      .limit(1)
+      .maybeSingle();
+    const isExternalNewJoiner = !existingContact?.id;
+
     const result = await upsertStudentFromExternal(admin, accountId, {
       phone: e164Phone,
       childName,
@@ -84,7 +95,9 @@ export async function POST(request: Request) {
       stage: 'Demo Joined',
       demoDate: todayIst,
       assignedTeacher: body?.teacher?.trim() || undefined,
-      notes: 'Joined via Open Group Demo Link (/join-demo)',
+      notes: isExternalNewJoiner
+        ? 'Joined via Open Group Demo Link (/join-demo) — External / Direct GOC'
+        : 'Joined via Open Group Demo Link (/join-demo)',
     });
 
     await upsertContactCustomFields(admin, accountId, result.contactId, {
@@ -92,9 +105,16 @@ export async function POST(request: Request) {
       'ERP Status': 'Demo Joined',
     });
 
-    await applyStageTags(admin, accountId, result.contactId, 'Demo Joined').catch(
-      () => {},
-    );
+    await Promise.all([
+      ensureContactHasTag(admin, accountId, result.contactId, 'kids'),
+      ensureContactHasTag(admin, accountId, result.contactId, 'joined_demo'),
+      isExternalNewJoiner
+        ? ensureContactHasTag(admin, accountId, result.contactId, 'direct_goc')
+        : Promise.resolve(),
+      applyStageTags(admin, accountId, result.contactId, 'Demo Joined').catch(
+        () => {},
+      ),
+    ]);
 
     return NextResponse.json({
       ok: true,

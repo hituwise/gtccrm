@@ -3,6 +3,7 @@ import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/automations/admin-client';
 import {
   applyStageTags,
+  ensureContactHasTag,
   ensureStudentsPipeline,
   upsertContactCustomFields,
 } from '@/lib/students/sync';
@@ -141,7 +142,11 @@ export async function POST(
     }
   }
 
-  await applyStageTags(admin, contact.account_id, contact.id, 'Demo Joined');
+  await Promise.all([
+    ensureContactHasTag(admin, contact.account_id, contact.id, 'kids'),
+    ensureContactHasTag(admin, contact.account_id, contact.id, 'joined_demo'),
+    applyStageTags(admin, contact.account_id, contact.id, 'Demo Joined'),
+  ]);
 
   return NextResponse.json({
     ok: true,

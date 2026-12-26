@@ -29,11 +29,22 @@ const STAGE_TAGS: Record<string, string[]> = {
   Lost: ['COLD_LEAD'],
 };
 
+export type StudentPipelineMode = 'online' | 'local';
+
+const LOCAL_AUTO_PULL_TAGS = new Set([
+  'local_lead',
+  'local_nurture',
+]);
+
 const STUDENT_AUTO_PULL_TAGS = new Set([
   'abacus_kids_interest',
   'demo_requested',
   'goc_nurture',
 ]);
+
+function getPipelineNameForMode(mode: StudentPipelineMode = 'online'): string {
+  return mode === 'local' ? 'Local' : 'Students';
+}
 
 export function normalizeStageName(raw?: string | null): StudentStageName {
   const val = String(raw ?? '').trim().toLowerCase();
@@ -51,16 +62,18 @@ export function normalizeStageName(raw?: string | null): StudentStageName {
 export async function ensureStudentsPipeline(
   db: SupabaseClient,
   accountId: string,
-  userId: string
+  userId: string,
+  mode: StudentPipelineMode = 'online'
 ): Promise<{
   pipelineId: string;
   stages: Array<{ id: string; name: string; position: number; color: string | null }>;
 }> {
+  const pipelineName = getPipelineNameForMode(mode);
   const { data: existing } = await db
     .from('pipelines')
     .select('id')
     .eq('account_id', accountId)
-    .eq('name', 'Students')
+    .eq('name', pipelineName)
     .limit(1)
     .maybeSingle();
 
@@ -69,11 +82,11 @@ export async function ensureStudentsPipeline(
   if (!pipelineId) {
     const { data: created, error } = await db
       .from('pipelines')
-      .insert({ account_id: accountId, user_id: userId, name: 'Students' })
+      .insert({ account_id: accountId, user_id: userId, name: pipelineName })
       .select('id')
       .single();
     if (error || !created) {
-      throw new Error(error?.message || 'Failed to create Students pipeline');
+      throw new Error(error?.message || `Failed to create ${pipelineName} pipeline`);
     }
     pipelineId = created.id as string;
   }
@@ -148,20 +161,22 @@ export async function upsertContactCustomFields(
   );
 
   for (const [fieldName, value] of entries) {
-    let fieldId = defByName.get(fieldName.trim().toLowerCase());
-    if (!fieldId && fieldName.trim().toLowerCase() === 'next followup date') {
+    const lowerName = fieldName.trim().toLowerCase();
+    let fieldId = defByName.get(lowerName);
+    if (!fieldId && (lowerName === 'next followup date' || lowerName === 'centre')) {
       const { data: createdField } = await db
         .from('custom_fields')
         .insert({
           account_id: accountId,
-          field_name: 'Next Followup Date',
+          user_id: await resolveAuditUserId(db, accountId),
+          field_name: fieldName.trim(),
           field_type: 'text',
         })
         .select('id')
         .single();
       if (createdField?.id) {
         fieldId = createdField.id;
-        defByName.set('next followup date', fieldId);
+        defByName.set(lowerName, fieldId);
       }
     }
     if (!fieldId) continue;
@@ -192,8 +207,10 @@ export async function applyStageTags(
   db: SupabaseClient,
   accountId: string,
   contactId: string,
-  stageName: StudentStageName
+  stageName: StudentStageName,
+  mode: StudentPipelineMode = 'online'
 ): Promise<void> {
+  if (mode === 'local') return;
   const tagNames = STAGE_TAGS[stageName] ?? [];
   if (tagNames.length === 0) return;
 
@@ -237,6 +254,7 @@ export interface UpsertStudentInput {
   childName?: string;
   childAge?: string;
   city?: string;
+  centre?: string;
   preferredSchedule?: string;
   stage?: string;
   demoDate?: string;
@@ -245,6 +263,7 @@ export interface UpsertStudentInput {
   erpLeadId?: string;
   notes?: string;
   dispatchStageTags?: boolean;
+  mode?: StudentPipelineMode;
 }
 
 export async function upsertStudentFromExternal(
@@ -253,6 +272,7 @@ export async function upsertStudentFromExternal(
   input: UpsertStudentInput
 ): Promise<{ contactId: string; dealId: string; stage: StudentStageName; created: boolean }> {
   const auditUserId = await resolveAuditUserId(db, accountId);
+  const mode: StudentPipelineMode = input.mode === 'local' ? 'local' : 'online';
 
   const { id: contactId } = await findOrCreateContact(db, accountId, auditUserId, {
     phone: input.phone,
@@ -261,13 +281,14 @@ export async function upsertStudentFromExternal(
   });
 
   const stageName = normalizeStageName(input.stage);
-  const { pipelineId, stages } = await ensureStudentsPipeline(db, accountId, auditUserId);
+  const { pipelineId, stages } = await ensureStudentsPipeline(db, accountId, auditUserId, mode);
   const targetStage = stages.find((s) => s.name === stageName) ?? stages[0];
 
   await upsertContactCustomFields(db, accountId, contactId, {
     'Child Name': input.childName,
     'Child Age': input.childAge,
     City: input.city,
+    Centre: input.centre,
     'Preferred Schedule': input.preferredSchedule,
     'Demo Date': input.demoDate,
     'Demo Time': input.demoTime,
@@ -329,11 +350,143 @@ export async function upsertStudentFromExternal(
     dealId = inserted.id as string;
   }
 
-  if (input.dispatchStageTags !== false) {
-    await applyStageTags(db, accountId, contactId, stageName);
+  if (mode === 'local') {
+    await ensureContactHasTag(db, accountId, contactId, 'local_lead');
+  } else if (input.dispatchStageTags !== false) {
+    await applyStageTags(db, accountId, contactId, stageName, mode);
   }
 
   return { contactId, dealId, stage: stageName, created };
+}
+
+export async function ensureContactHasTag(
+  db: SupabaseClient,
+  accountId: string,
+  contactId: string,
+  tagName: string
+): Promise<void> {
+  const { data: existingTag } = await db
+    .from('tags')
+    .select('id')
+    .eq('account_id', accountId)
+    .ilike('name', tagName)
+    .limit(1)
+    .maybeSingle();
+
+  let tagId = existingTag?.id as string | undefined;
+  if (!tagId) {
+    const { data: createdTag } = await db
+      .from('tags')
+      .insert({ account_id: accountId, name: tagName, color: '#0ea5e9' })
+      .select('id')
+      .single();
+    tagId = createdTag?.id as string | undefined;
+  }
+  if (!tagId) return;
+
+  await db
+    .from('contact_tags')
+    .upsert({ contact_id: contactId, tag_id: tagId }, { onConflict: 'contact_id,tag_id' });
+}
+
+export async function transferStudentMode(
+  db: SupabaseClient,
+  accountId: string,
+  userId: string,
+  dealId: string,
+  targetMode: StudentPipelineMode
+): Promise<{ dealId: string; pipelineId: string; stage: StudentStageName; mode: StudentPipelineMode }> {
+  const { data: deal, error: dealErr } = await db
+    .from('deals')
+    .select('id, contact_id, pipeline_id, stage_id')
+    .eq('id', dealId)
+    .eq('account_id', accountId)
+    .single();
+
+  if (dealErr || !deal) {
+    throw new Error('Lead not found');
+  }
+
+  let currentStageName: StudentStageName = 'New Lead';
+  if (deal.stage_id) {
+    const { data: currentStage } = await db
+      .from('pipeline_stages')
+      .select('name')
+      .eq('id', deal.stage_id)
+      .maybeSingle();
+    if (currentStage?.name) {
+      currentStageName = normalizeStageName(currentStage.name as string);
+    }
+  }
+
+  const { pipelineId: targetPipelineId, stages: targetStages } =
+    await ensureStudentsPipeline(db, accountId, userId, targetMode);
+  const targetStage =
+    targetStages.find((s) => s.name === currentStageName) ?? targetStages[0];
+  if (!targetStage) {
+    throw new Error('Target pipeline has no stages');
+  }
+
+  const { error: updateErr } = await db
+    .from('deals')
+    .update({
+      pipeline_id: targetPipelineId,
+      stage_id: targetStage.id,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', dealId)
+    .eq('account_id', accountId);
+
+  if (updateErr) {
+    throw new Error(updateErr.message);
+  }
+
+  if (deal.contact_id) {
+    const { data: allTags } = await db
+      .from('tags')
+      .select('id, name')
+      .eq('account_id', accountId);
+
+    const tagIdByLower = new Map<string, string>(
+      ((allTags ?? []) as Array<{ id: string; name: string }>).map((t) => [
+        t.name.trim().toLowerCase(),
+        t.id,
+      ])
+    );
+
+    if (targetMode === 'online') {
+      const removeIds = ['local_lead', 'local_nurture']
+        .map((n) => tagIdByLower.get(n))
+        .filter((id): id is string => Boolean(id));
+      if (removeIds.length > 0) {
+        await db
+          .from('contact_tags')
+          .delete()
+          .eq('contact_id', deal.contact_id)
+          .in('tag_id', removeIds);
+      }
+      await ensureContactHasTag(db, accountId, deal.contact_id, 'goc_nurture');
+    } else {
+      const removeIds = ['goc_nurture']
+        .map((n) => tagIdByLower.get(n))
+        .filter((id): id is string => Boolean(id));
+      if (removeIds.length > 0) {
+        await db
+          .from('contact_tags')
+          .delete()
+          .eq('contact_id', deal.contact_id)
+          .in('tag_id', removeIds);
+      }
+      await ensureContactHasTag(db, accountId, deal.contact_id, 'local_lead');
+    }
+  }
+
+  return {
+    dealId,
+    pipelineId: targetPipelineId,
+    stage: normalizeStageName(targetStage.name),
+    mode: targetMode,
+  };
 }
 
 export async function ensureStudentForInterestTag(
@@ -342,10 +495,42 @@ export async function ensureStudentForInterestTag(
   contactId: string,
   tagName: string
 ): Promise<void> {
-  if (!STUDENT_AUTO_PULL_TAGS.has(tagName.trim().toLowerCase())) return;
+  const lowerTag = tagName.trim().toLowerCase();
+  const isLocalTag = LOCAL_AUTO_PULL_TAGS.has(lowerTag);
+  const isOnlineTag = STUDENT_AUTO_PULL_TAGS.has(lowerTag);
+  if (!isLocalTag && !isOnlineTag) return;
 
   const auditUserId = await resolveAuditUserId(db, accountId);
-  const { pipelineId, stages } = await ensureStudentsPipeline(db, accountId, auditUserId);
+
+  if (isOnlineTag && !isLocalTag) {
+    // Keep local leads isolated from the Online Students pipeline
+    const { data: localPipe } = await db
+      .from('pipelines')
+      .select('id')
+      .eq('account_id', accountId)
+      .eq('name', 'Local')
+      .limit(1)
+      .maybeSingle();
+    if (localPipe?.id) {
+      const { data: localDeal } = await db
+        .from('deals')
+        .select('id')
+        .eq('account_id', accountId)
+        .eq('pipeline_id', localPipe.id)
+        .eq('contact_id', contactId)
+        .limit(1)
+        .maybeSingle();
+      if (localDeal?.id) return;
+    }
+  }
+
+  const mode: StudentPipelineMode = isLocalTag ? 'local' : 'online';
+  const { pipelineId, stages } = await ensureStudentsPipeline(
+    db,
+    accountId,
+    auditUserId,
+    mode
+  );
 
   const { data: existingDeal } = await db
     .from('deals')
