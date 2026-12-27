@@ -1,5 +1,6 @@
 import { requireApiKey } from '@/lib/auth/api-context';
 import { ok, fail, toApiErrorResponse } from '@/lib/api/v1/respond';
+import { normalizeSheetPhone } from '@/lib/sheets/phone';
 import { upsertStudentFromExternal } from '@/lib/students/sync';
 
 export async function POST(request: Request) {
@@ -14,10 +15,15 @@ export async function POST(request: Request) {
       return fail('bad_request', 'Request body must be a JSON object', 400);
     }
 
-    const phone = typeof body.phone === 'string' ? body.phone.trim() : '';
-    if (!phone) {
+    const rawPhone = typeof body.phone === 'string' ? body.phone.trim() : '';
+    if (!rawPhone) {
       return fail('bad_request', "'phone' is required", 400);
     }
+    const norm = normalizeSheetPhone(rawPhone, 'IN');
+    if (!norm.phone) {
+      return fail('bad_request', norm.reason || 'Invalid phone number', 400);
+    }
+    const phone = norm.phone.startsWith('+') ? norm.phone : `+${norm.phone}`;
 
     const result = await upsertStudentFromExternal(ctx.supabase, ctx.accountId, {
       phone,

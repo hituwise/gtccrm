@@ -11,8 +11,8 @@ import { supabaseAdmin } from '@/lib/automations/admin-client';
 import { syncSheetSource, type SyncSummary } from '@/lib/sheets/sync';
 import type { SheetLeadSource } from '@/types';
 
-// Hobby caps at 60s; Pro allows more. Keep the value valid on both.
-export const maxDuration = 60;
+// Pro allows up to 300s (800s max) for multi-sheet syncs.
+export const maxDuration = 300;
 export const dynamic = 'force-dynamic';
 
 function isDue(source: SheetLeadSource, now = Date.now()): boolean {
