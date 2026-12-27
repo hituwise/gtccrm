@@ -24,6 +24,8 @@
     "notifications": "Notifications",
     "contacts": "Contacts",
     "students": "Students",
+    "local": "Local",
+    "webinars": "Webinars",
     "pipelines": "Pipelines",
     "broadcasts": "Broadcasts",
     "automations": "Automations",
@@ -50,6 +52,8 @@
     "notifications": "Notifications",
     "contacts": "Contacts",
     "students": "Students",
+    "local": "Local",
+    "webinars": "Webinars",
     "pipelines": "Pipelines",
     "broadcasts": "Broadcasts",
     "automations": "Automations",
@@ -341,6 +345,7 @@
       "addContactBtn": "Add Contact",
       "searchPlaceholder": "Search by name, phone, or email...",
       "filterByTags": "Filter by tags",
+    "filterByDate": "Filter by date",
       "clearAll": "Clear all",
       "noTagsYet": "No tags yet.",
       "selectedCount": "{count} selected",
@@ -417,9 +422,9 @@
         "custom": "Custom Fields",
         "deals": "Deals",
         "tags": "Tags",
-      "noTags": "No tags",
-      "noDeals": "No deals",
-      "addNotePlaceholder": "Add a note..."
+        "noTags": "No tags",
+        "noDeals": "No deals",
+        "addNotePlaceholder": "Add a note..."
       },
       "actions": {
         "edit": "Edit",
@@ -542,6 +547,32 @@
       "toastDeleteFailed": "Could not delete field.",
       "toastDeleted": "Deleted \"{name}\"."
     }
+  },
+  "DateFilter": {
+    "label": "Date",
+    "active": "Active",
+    "clear": "Clear",
+    "fieldLabel": "Date to filter on",
+    "conditionLabel": "Condition",
+    "dateLabel": "Date",
+    "endDateLabel": "End date",
+    "and": "and",
+    "field": {
+      "lead_added": "Lead added",
+      "tag_added": "Tag added"
+    },
+    "condition": {
+      "before": "Before",
+      "after": "After",
+      "between": "Between"
+    },
+    "presets": {
+      "today": "Today",
+      "last7": "Last 7 days",
+      "last30": "Last 30 days",
+      "older30": "Older than 30 days"
+    },
+    "tagHint": "Select a tag to filter by when it was added."
   },
   "Pipelines": {
     "page": {
@@ -1030,6 +1061,27 @@
         "unknown": "{name} ({lang}) — not in approved list",
         "unknownLang": "unknown"
       },
+      "templateVars": {
+        "title": "Template variables",
+        "hint": "Map each placeholder to a contact field, or type your own value.",
+        "choose": "Choose a field…",
+        "customText": "Custom text",
+        "customTextPlaceholder": "Type a value",
+        "contactFields": "Contact fields",
+        "customFields": "Custom fields",
+        "headerLabel": "Header {{1}}",
+        "bodyLabel": "Body variables",
+        "buttonSectionLabel": "Button links",
+        "buttonLabel": "Button “{text}”",
+        "preview": "Preview",
+        "fields": {
+          "name": "Name",
+          "first_name": "First name",
+          "phone": "Phone",
+          "email": "Email",
+          "company": "Company"
+        }
+      },
       "branches": {
         "yes": "Yes",
         "no": "No"
@@ -1477,13 +1529,11 @@
       "deleteLocallyAria": "Delete template locally",
       "deleteMetaLocallyTitle": "Delete from Meta and locally",
       "deleteLocallyTitle": "Delete locally",
-      
       "dialogEditTitle": "Edit Message Template",
       "dialogNewTitle": "New Message Template",
       "dialogEditDesc": "Save your changes to re-submit to Meta. Status will flip back to PENDING during review.",
       "dialogNewDesc": "Build a template and submit it to Meta for approval. Once approved, you can use it in broadcasts and the inbox.",
       "authWarning": "AUTHENTICATION templates have a fixed body + OTP button shape that needs a different builder. Create them in Meta WhatsApp Manager for now and use <bold>Sync from Meta</bold> to bring them in.",
-      
       "templateName": "Template Name",
       "namePlaceholder": "e.g. order_confirmation",
       "nameFixed": "Name is fixed once a template exists on Meta — create a new template to change it.",
@@ -1492,7 +1542,6 @@
       "language": "Language",
       "langFixed": "Language is fixed once a template exists on Meta.",
       "langHint": "Must match the exact code on Meta — <code>en_US</code> and <code>en</code> are distinct.",
-      
       "header": "Header",
       "headerNone": "None",
       "headerText": "Text",
@@ -1502,7 +1551,6 @@
       "headerTextPlaceholder": "Header text (max 60 chars, optional {{1}})",
       "headerSampleAria": "Sample value for header variable",
       "headerSamplePlaceholder": "Sample value for {{1}} (required for Meta review)",
-      
       "uploadImage": "Upload image",
       "uploadVideo": "Upload video",
       "uploadDocument": "Upload document",
@@ -1514,17 +1562,14 @@
       "mediaHint": "Upload a file or paste a public HTTPS link — we upload it to Meta for review automatically.",
       "videoHint": " MP4 or 3GPP, ≤16 MB, ≤60 seconds recommended.",
       "documentHint": " PDF, Word, PowerPoint, Excel or text, ≤100 MB via link (≤16 MB when uploaded here).",
-      
       "bodyText": "Body Text",
       "bodyPlaceholder": "Hello {{1}}, your order {{2}} is confirmed.",
       "bodyHint": "Use {{1}}, {{2}} for variables (must be contiguous starting at {{1}}).",
       "sampleValues": "Sample values (Meta uses these to review your template)",
       "sampleAria": "Sample value for body variable {var}",
       "samplePlaceholder": "Sample for {var}",
-      
       "footer": "Footer (optional)",
       "footerPlaceholder": "Optional footer text (max 60 chars)",
-      
       "buttons": "Buttons (optional)",
       "addButton": "Add Button",
       "buttonsLimit": "Up to {max} buttons. QUICK_REPLY buttons must come before URL / phone / copy-code buttons.",
@@ -1537,19 +1582,16 @@
       "urlSamplePlaceholder": "Example value for {{1}} (required when URL has a variable)",
       "phonePlaceholder": "+15551234567",
       "codePlaceholder": "Example code (e.g. SUMMER20)",
-      
       "cancel": "Cancel",
       "saving": "Saving…",
       "submitting": "Submitting…",
       "saveResubmit": "Save & Resubmit",
       "submitApproval": "Submit for Approval",
-      
       "deleteDialogTitle": "Delete template?",
       "deleteMetaDesc": "\"{name}\" will be deleted from Meta and from wacrm. Active broadcasts using this template will start failing on their next send. This can't be undone.",
       "deleteLocalDesc": "\"{name}\" will be deleted from wacrm. It was never submitted to Meta, so no remote cleanup is needed.",
       "deleting": "Deleting…",
       "delete": "Delete",
-      
       "toastLoadFailed": "Failed to load templates",
       "toastSubmitFailed": "Failed to submit",
       "toastSubmitEditSuccess": "Edit submitted — Meta typically reviews within 24 hours.",
@@ -1697,7 +1739,8 @@
       "deals": "Deals & currency",
       "members": "Team members",
       "products": "Products & Services",
-      "api": "API keys"
+      "api": "API keys",
+      "lead-sources": "Lead sources"
     },
     "groups": {
       "account": "Account",
@@ -1732,7 +1775,6 @@
       "profileSaved": "Profile saved",
       "emailChangeFailed": "Email change failed: {message}",
       "profileSavedEmailCheck": "Profile saved — check your email to confirm the address change",
-      
       "passwordTitle": "Password",
       "passwordDesc": "Use at least {min} characters. You will stay signed in on this device after changing it.",
       "currentPassword": "Current password",
@@ -1746,7 +1788,6 @@
       "currentPasswordIncorrect": "Current password is incorrect",
       "passwordUpdateFailed": "Password update failed: {message}",
       "passwordUpdated": "Password updated",
-      
       "sessionsTitle": "Active sessions",
       "sessionsDesc": "Sign out of every device where you're logged in — including this one. Useful if you lost a laptop or shared your password.",
       "signOutAll": "Sign out of all devices",
@@ -1913,6 +1954,78 @@
       "editDoc": "Edit",
       "deleteDoc": "Delete",
       "loading": "Loading…"
+    },
+    "leadSources": {
+      "title": "Lead sources",
+      "description": "Pull leads from a Google Sheet into contacts, then start a nurture sequence automatically.",
+      "add": "Add sheet",
+      "empty": "No lead sources yet. Add a Google Sheet to import leads and start the nurture sequence.",
+      "readOnly": "Only admins can change lead sources. You can still run a sync.",
+      "loadFailed": "Could not load lead sources.",
+      "previewFailed": "Could not read that sheet.",
+      "urlRequired": "Paste the Google Sheet link first.",
+      "phoneRequired": "Choose which column holds the phone number.",
+      "dateRequired": "Choose which column holds the lead date, or clear the \"leads from\" date.",
+      "saveFailed": "Could not save the lead source.",
+      "deleteFailed": "Could not delete the lead source.",
+      "deleteConfirm": "Delete the lead source \"{name}\"? Contacts already imported stay in the CRM.",
+      "created": "Lead source added.",
+      "updated": "Lead source updated.",
+      "deleted": "Lead source deleted.",
+      "syncing": "Syncing…",
+      "syncNow": "Sync now",
+      "syncFailed": "Sync failed.",
+      "syncDone": "Synced: {inserted} new, {updated} matched, {enrolled} enrolled.",
+      "openSheet": "Open sheet",
+      "activeToggle": "Sync this source",
+      "paused": "Paused",
+      "neverSynced": "Never synced",
+      "lastSync": "Last sync {when}",
+      "intervalValue": "Every {interval}",
+      "runCounts": "Last run: {inserted} new · {updated} matched · {enrolled} enrolled · {invalid} invalid · {filtered} before date",
+      "edit": "Edit",
+      "remove": "Delete",
+      "columns": {
+        "phone": "Phone",
+        "name": "Name",
+        "email": "Email",
+        "company": "Company",
+        "tags": "Tags",
+        "date": "Lead date"
+      },
+      "dialog": {
+        "createTitle": "Add lead source",
+        "editTitle": "Edit lead source",
+        "description": "Leads are matched on phone number. Existing contacts are only filled in, never overwritten.",
+        "name": "Name",
+        "namePlaceholder": "e.g. Facebook leads",
+        "sheetUrl": "Google Sheet link",
+        "sheetUrlHint": "Paste the normal browser link. Share the sheet as \"Anyone with the link\" (Viewer), or configure a service account.",
+        "loadColumns": "Load columns",
+        "gid": "Tab id (gid)",
+        "headerRow": "Header row",
+        "headerRowHint": "Header row is the 1-based row with your column names. Leave the tab id empty to use the first tab.",
+        "defaultCountry": "Default country",
+        "mapping": "Column mapping",
+        "mappingHint": "Header names are saved, so reordering columns in the sheet does not break the import.",
+        "dataRows": "{count} data rows",
+        "modeServiceAccount": "service account",
+        "modePublicCsv": "public link",
+        "ignore": "Do not import",
+        "leadSince": "Import leads from",
+        "leadSinceHint": "Rows dated before this day are skipped, so old history stays out of the nurture sequence. Leave it empty to import every row. Rows with no usable date are still imported.",
+        "leadSinceClear": "Import all",
+        "tagName": "Nurture tag",
+        "tagNameHint": "Applied to every synced lead. A \"tag added\" automation with this tag starts the sequence.",
+        "interval": "Sync interval",
+        "every": "Every {interval}",
+        "saveExtraFields": "Save unmapped columns as custom fields",
+        "active": "Sync automatically",
+        "nurtureHint": "Next step: create a \"Lead nurture sequence\" automation with a \"Tag added\" trigger for this tag. Steps must use approved WhatsApp templates because cold leads are outside the 24-hour window.",
+        "cancel": "Cancel",
+        "save": "Save",
+        "saving": "Saving…"
+      }
     }
   },
   "SignupPage": {

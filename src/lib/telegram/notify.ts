@@ -168,6 +168,48 @@ async function fetchLeadContext(
   }
 }
 
+async function sendLocalTelegramOrHermes(text: string, payload: Record<string, unknown>): Promise<void> {
+  const hermesUrl = process.env.HERMES_LOCAL_WEBHOOK_URL;
+  if (hermesUrl) {
+    try {
+      await fetch(hermesUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, text }),
+      });
+    } catch (err) {
+      console.warn('[telegram] HERMES_LOCAL_WEBHOOK_URL failed:', err);
+    }
+  }
+
+  const localToken = process.env.LOCAL_TELEGRAM_BOT_TOKEN;
+  const localChatIds = process.env.LOCAL_TELEGRAM_CHAT_ID;
+  if (!localToken || !localChatIds) return;
+
+  for (const chatId of localChatIds.split(',').map((s) => s.trim()).filter(Boolean)) {
+    try {
+      await fetch(`https://api.telegram.org/bot${localToken}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: text.slice(0, 4000),
+          disable_web_page_preview: true,
+        }),
+      });
+    } catch (err) {
+      console.warn('[telegram] local sendMessage error:', err);
+    }
+  }
+}
+
+function isLocalLeadTags(tagNames: string[]): boolean {
+  return tagNames.some((t) => {
+    const lower = t.trim().toLowerCase();
+    return lower === 'local_lead' || lower === 'local_nurture';
+  });
+}
+
 export async function notifyTelegramHandoff(args: {
   db?: SupabaseClient;
   accountId: string;
@@ -183,6 +225,29 @@ export async function notifyTelegramHandoff(args: {
     args.contactId,
     args.conversationId
   );
+  if (isLocalLeadTags(ctx.tagNames)) {
+    const name = args.contactName || ctx.name || 'Lead';
+    const phone = args.phone || ctx.phone;
+    const msg = [
+      `[LOCAL] LeadPilot Handoff (${args.reason})`,
+      `Lead: ${name}${phone ? ` (${phone})` : ''}`,
+      args.lastUserMessage ? `Message: ${args.lastUserMessage}` : null,
+      `[acc:${args.accountId}] [conv:${args.conversationId}]`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+    await sendLocalTelegramOrHermes(msg, {
+      event: 'local_handoff',
+      accountId: args.accountId,
+      conversationId: args.conversationId,
+      contactId: args.contactId,
+      name,
+      phone,
+      reason: args.reason,
+      lastUserMessage: args.lastUserMessage ?? null,
+    });
+    return;
+  }
   const name = args.contactName || ctx.name || 'Lead';
   const phone = args.phone || ctx.phone;
   const cohort = resolveCohortBadge({
@@ -232,6 +297,9 @@ export async function notifyTelegramBooking(args: {
     args.contactId,
     args.conversationId
   );
+  if (isLocalLeadTags(ctx.tagNames)) {
+    return;
+  }
   const name = ctx.name || 'Lead';
   const cohort = resolveCohortBadge({
     productKey: ctx.productKey,

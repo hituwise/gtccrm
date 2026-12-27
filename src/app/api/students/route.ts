@@ -5,17 +5,25 @@ import {
   ensureStudentsPipeline,
   ensureStudentForInterestTag,
   upsertStudentFromExternal,
+  type StudentPipelineMode,
 } from '@/lib/students/sync';
 
 export const dynamic = 'force-dynamic';
 
-export async function GET() {
+function parseMode(raw: string | null | undefined): StudentPipelineMode {
+  return raw === 'local' ? 'local' : 'online';
+}
+
+export async function GET(request: Request) {
   try {
     const ctx = await requireRole('viewer');
+    const url = new URL(request.url);
+    const mode = parseMode(url.searchParams.get('mode'));
     const { pipelineId, stages } = await ensureStudentsPipeline(
       ctx.supabase,
       ctx.accountId,
-      ctx.userId
+      ctx.userId,
+      mode
     );
 
     const { data: deals, error } = await ctx.supabase
@@ -123,6 +131,11 @@ export async function GET() {
           childName: customMap['child name'] ?? (deal.title as string) ?? '',
           childAge: customMap['child age'] ?? '',
           city: customMap['city'] ?? '',
+          centre:
+            customMap['centre'] ??
+            customMap['center'] ??
+            customMap['preferred centre'] ??
+            '',
           preferredSchedule: customMap['preferred schedule'] ?? '',
           demoDate: customMap['demo date'] ?? '',
           demoTime: customMap['demo time'] ?? '',
@@ -157,17 +170,26 @@ export async function GET() {
 export async function POST(request: Request) {
   try {
     const ctx = await requireRole('agent');
+    const url = new URL(request.url);
     const body = (await request.json().catch(() => null)) as Record<
       string,
       unknown
     > | null;
+    const mode = parseMode(
+      (typeof body?.mode === 'string' ? body.mode : null) ??
+        url.searchParams.get('mode')
+    );
 
     if (body?.action === 'import_tags') {
+      const targetTags =
+        mode === 'local'
+          ? ['local_lead', 'local_nurture']
+          : ['ABACUS_KIDS_INTEREST', 'DEMO_REQUESTED', 'goc_nurture'];
       const { data: tagRows } = await ctx.supabase
         .from('tags')
         .select('id, name')
         .eq('account_id', ctx.accountId)
-        .in('name', ['ABACUS_KIDS_INTEREST', 'DEMO_REQUESTED', 'goc_nurture']);
+        .in('name', targetTags);
 
       let imported = 0;
       for (const tag of (tagRows ?? []) as Array<{ id: string; name: string }>) {
@@ -202,6 +224,7 @@ export async function POST(request: Request) {
       childName: typeof body?.childName === 'string' ? body.childName : undefined,
       childAge: typeof body?.childAge === 'string' ? body.childAge : undefined,
       city: typeof body?.city === 'string' ? body.city : undefined,
+      centre: typeof body?.centre === 'string' ? body.centre : undefined,
       preferredSchedule:
         typeof body?.preferredSchedule === 'string'
           ? body.preferredSchedule
@@ -214,6 +237,7 @@ export async function POST(request: Request) {
           ? body.assignedTeacher
           : undefined,
       notes: typeof body?.notes === 'string' ? body.notes : undefined,
+      mode,
     });
 
     return NextResponse.json({ ok: true, ...result }, { status: 201 });

@@ -8,6 +8,7 @@ import {
   normalizeStageName,
   syncStudentBookingToCalendar,
   upsertContactCustomFields,
+  type StudentPipelineMode,
 } from '@/lib/students/sync';
 
 export async function PATCH(
@@ -33,10 +34,24 @@ export async function PATCH(
       return NextResponse.json({ error: 'Student not found' }, { status: 404 });
     }
 
+    const { data: pipelineRow } = deal.pipeline_id
+      ? await ctx.supabase
+          .from('pipelines')
+          .select('name')
+          .eq('id', deal.pipeline_id)
+          .maybeSingle()
+      : { data: null };
+
+    const mode: StudentPipelineMode =
+      String(pipelineRow?.name ?? '').trim().toLowerCase() === 'local'
+        ? 'local'
+        : 'online';
+
     const { stages } = await ensureStudentsPipeline(
       ctx.supabase,
       ctx.accountId,
-      ctx.userId
+      ctx.userId,
+      mode
     );
 
     const updates: Record<string, unknown> = {
@@ -108,6 +123,7 @@ export async function PATCH(
         'Child Age':
           typeof body?.childAge === 'string' ? body.childAge : undefined,
         City: typeof body?.city === 'string' ? body.city : undefined,
+        Centre: typeof body?.centre === 'string' ? body.centre : undefined,
         'Preferred Schedule':
           typeof body?.preferredSchedule === 'string'
             ? body.preferredSchedule
@@ -135,11 +151,13 @@ export async function PATCH(
           ctx.supabase,
           ctx.accountId,
           deal.contact_id,
-          normalizeStageName(stageName)
+          normalizeStageName(stageName),
+          mode
         );
       }
 
       if (
+        mode === 'online' &&
         typeof body?.demoDate === 'string' &&
         body.demoDate.trim() &&
         typeof body?.demoTime === 'string' &&
