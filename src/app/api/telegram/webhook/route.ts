@@ -202,7 +202,7 @@ async function processTelegramUpdate(
           const effectiveEmail = contact?.email || state?.email || null;
 
           // Extract fallback slot from Telegram alert text, recent messages, or Student custom fields
-          const alertText = callback.message?.text || '';
+          const alertText = cb.message?.text || '';
           const alertSlotMatch = alertText.match(/(?:Slot|Time|Requested)\s*:\s*(.+)/i);
           let cfDemoDate = '';
           let cfDemoTime = '';
