@@ -1082,7 +1082,12 @@ async function processTelegramUpdate(
 
           if (rating !== null) {
             const temp = rating >= 7 ? 'hot' : rating >= 4 ? 'warm' : 'cold';
-            await updateLeadTemperature(db, accountId, targetContactId, temp);
+            await updateLeadTemperature({
+              db,
+              accountId,
+              contactId: targetContactId,
+              temperature: temp,
+            });
           }
 
           try {
@@ -1562,7 +1567,12 @@ async function processTelegramUpdate(
               note: dealNote,
               displayName: targetContact.name || targetContact.phone || p10,
             });
-            await updateLeadTemperature(db, accountId, targetContact.id, temp);
+            await updateLeadTemperature({
+              db,
+              accountId,
+              contactId: targetContact.id,
+              temperature: temp,
+            });
             await db.from('contacts').update({ lead_score: pct }).eq('id', targetContact.id);
             await db
               .from('contact_notes')
@@ -1964,7 +1974,12 @@ async function processTelegramUpdate(
                   note: dealNote,
                   displayName: picked.label,
                 });
-                await updateLeadTemperature(db, accountId, picked.contactId, temp);
+                await updateLeadTemperature({
+                  db,
+                  accountId,
+                  contactId: picked.contactId,
+                  temperature: temp,
+                });
                 await db.from('contacts').update({ lead_score: pct }).eq('id', picked.contactId);
 
                 try {
