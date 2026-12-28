@@ -1480,6 +1480,114 @@ async function processTelegramUpdate(
           trimmedText
         );
 
+      // Deterministic fast-path for single-student demo feedback with phone + score/done:
+      // e.g. "Avishka Tiwari (916386267772) -> done Hitendra's demo score 9/10"
+      const directPhoneMatch = trimmedText.match(/(?:\+?91[\s-]?)?([6-9]\d{9})\b/);
+      const directScoreMatch =
+        trimmedText.match(/\b(10|[1-9])\s*(?:\/\s*10|out\s*of\s*10)\b/i) ||
+        trimmedText.match(/\b(?:rating|score|scale)\s*[:\-]?\s*(10|[1-9])\b/i);
+      const isDirectDemoDoneFeedback =
+        Boolean(directPhoneMatch) &&
+        !trimmedText.startsWith('/') &&
+        !/\b(?:joined\s+(?:the\s+)?demo|demo\s+joined|demo\s*2|day\s*2|tomorrow|kal|payment|paid|rs\.?|₹)\b/i.test(
+          trimmedText
+        ) &&
+        (Boolean(directScoreMatch) || /\bdemo\b/i.test(trimmedText) && /\bdone\b/i.test(trimmedText));
+
+      if (isDirectDemoDoneFeedback && directPhoneMatch) {
+        try {
+          void sendTelegramTyping(String(msg.chat.id));
+          const p10 = directPhoneMatch[1];
+          const { data: pHits } = await db
+            .from('contacts')
+            .select('id, name, phone')
+            .eq('account_id', accountId)
+            .ilike('phone', `%${p10}%`)
+            .limit(1);
+
+          let targetContact = pHits?.[0] ?? null;
+          if (!targetContact) {
+            const nameBeforePhone = trimmedText
+              .split(directPhoneMatch[0])[0]
+              .replace(/[()→\-:,\d+]+$/g, '')
+              .trim();
+            if (nameBeforePhone.length >= 2) {
+              const { data: created } = await db
+                .from('contacts')
+                .insert({
+                  account_id: accountId,
+                  name: nameBeforePhone,
+                  phone: `+91${p10}`,
+                })
+                .select('id, name, phone')
+                .single();
+              targetContact = created ?? null;
+            }
+          }
+
+          if (targetContact?.id) {
+            const auditUserId = await resolveAuditUserId(db, accountId);
+            const { data: activeTeachersList } = await db
+              .from('team_teachers')
+              .select('name')
+              .eq('account_id', accountId);
+            const teacherNames = (activeTeachersList ?? []).map((t) => t.name).filter(Boolean);
+            const rawSender =
+              [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ').trim() ||
+              msg.from?.username ||
+              '';
+            const senderTeacher = rawSender
+              ? teacherNames.find(
+                  (n) =>
+                    rawSender.toLowerCase().includes(n.toLowerCase().split(' ')[0]) ||
+                    n.toLowerCase().includes(rawSender.toLowerCase().split(' ')[0])
+                ) || rawSender
+              : null;
+            const mentionedTeacher = teacherNames.find((n) =>
+              trimmedText.toLowerCase().includes(n.toLowerCase().split(' ')[0])
+            );
+            const effectiveTeacher = mentionedTeacher || senderTeacher || null;
+            const score = directScoreMatch ? parseInt(directScoreMatch[1], 10) : 7;
+            const pct = score * 10;
+            const temp = score >= 7 ? 'hot' : score >= 4 ? 'warm' : 'cold';
+            const dealNote = `${pct}% ${temp.toUpperCase()} | ${
+              effectiveTeacher ? `By ${effectiveTeacher} | ` : ''
+            }${trimmedText}`.slice(0, 220);
+
+            await upsertContactCustomFields(db, accountId, targetContact.id, {
+              'Assigned Teacher': effectiveTeacher || undefined,
+              'ERP Status': 'Demo Done',
+            });
+            await moveStudentToDemoDone(db, accountId, targetContact.id, {
+              note: dealNote,
+              displayName: targetContact.name || targetContact.phone || p10,
+            });
+            await updateLeadTemperature(db, accountId, targetContact.id, temp);
+            await db.from('contacts').update({ lead_score: pct }).eq('id', targetContact.id);
+            await db
+              .from('contact_notes')
+              .insert({
+                account_id: accountId,
+                contact_id: targetContact.id,
+                user_id: auditUserId,
+                author_type: 'agent',
+                note_text: `🎓 Demo Completed | Teacher: ${effectiveTeacher || 'Team'} | Parent Rating: ${score}/10 (${pct}%)\nFeedback: ${trimmedText}`,
+              })
+              .then(undefined, () => {});
+
+            await sendTelegramMessage(
+              `✅ Saved Teacher Feedback:\n• ${targetContact.name || p10} (${targetContact.phone || `+91${p10}`}): ${score}/10 (${pct}% ${temp.toUpperCase()})${
+                effectiveTeacher ? ` [Teacher: ${effectiveTeacher}]` : ''
+              }\nStage updated to Demo Done & tags applied (DEMO_ATTENDED, ENROLLMENT_INTEREST).`,
+              String(msg.chat.id)
+            );
+            return NextResponse.json({ ok: true });
+          }
+        } catch (directFbErr) {
+          console.error('[telegram/webhook] direct demo feedback error:', directFbErr);
+        }
+      }
+
       // Natural-language teacher feedback & multi-student attendance/Day-2 scheduler:
       // Catches messages like:
       // - "Duksha, kritika rahul Solanki 919958496810 ... both joined today and tomorrow 4:00 pm demo 2 with Hitendra"
@@ -1504,7 +1612,7 @@ async function processTelegramUpdate(
               '"entries": [{"childName": string|null, "parentName": string|null, "studentName": string|null, "phoneLast10": string|null, "teacherName": string|null, "score1to10": number|null, "summary": string|null}]}. ' +
               'CRITICAL RULES:\n' +
               '1. Use "attendance_and_schedule" when the team reports that 1+ students joined demo today / day 1 and/or schedules demo 2 / next slot (e.g. "tomorrow 4:00 pm").\n' +
-              '2. Use "student_feedback" when sharing demo performance, parent interest, level recommendation, or scores (e.g. 7/10).\n' +
+              '2. Use "student_feedback" when sharing demo performance, parent interest, level recommendation, "done", or scores (e.g. "Avishka Tiwari (916386267772) -> done Hitendra\'s demo score 9/10").\n' +
               '3. When two names appear before a phone number (e.g. "Duksha, kritika rahul Solanki 919958496810"), the FIRST is childName and the SECOND is parentName.\n' +
               '4. Match any teacher name (even with minor typos like "Tejswi") to the closest name in Known active teachers. NEVER invent a teacherName if none is mentioned; set null.',
             messages: [{ role: 'user', content: trimmedText }],
