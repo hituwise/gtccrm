@@ -15,6 +15,7 @@ import { findActiveBookingForContact } from '@/lib/calendar/booking-coordinator'
 import {
   applyStageTags,
   ensureStudentsPipeline,
+  moveStudentToDemoDone,
   syncStudentBookingToCalendar,
   upsertContactCustomFields,
 } from '@/lib/students/sync';
@@ -1069,21 +1070,15 @@ async function processTelegramUpdate(
             displayName = c?.name || c?.phone || targetContactId;
           }
 
-          const nowIso = new Date().toISOString();
-          if (doneStage) {
-            await db
-              .from('deals')
-              .update({ stage_id: doneStage.id, updated_at: nowIso })
-              .eq('account_id', accountId)
-              .eq('pipeline_id', pipelineId)
-              .eq('contact_id', targetContactId);
-          }
-
+          const dealNote = `${rating !== null ? `${rating * 10}% | ` : ''}${matchedTeacher ? `By ${matchedTeacher} | ` : ''}${trimmedText.slice(0, 160)}`;
           await upsertContactCustomFields(db, accountId, targetContactId, {
             'Assigned Teacher': matchedTeacher || undefined,
             'ERP Status': 'Demo Done',
           });
-          await applyStageTags(db, accountId, targetContactId, 'Demo Done');
+          await moveStudentToDemoDone(db, accountId, targetContactId, {
+            note: dealNote,
+            displayName,
+          });
 
           if (rating !== null) {
             const temp = rating >= 7 ? 'hot' : rating >= 4 ? 'warm' : 'cold';
@@ -1099,15 +1094,6 @@ async function processTelegramUpdate(
               author_type: 'agent',
               note_text: feedbackBody,
             });
-            await db
-              .from('deals')
-              .update({
-                notes: `${rating !== null ? `${rating * 10}% | ` : ''}${matchedTeacher ? `By ${matchedTeacher} | ` : ''}${trimmedText.slice(0, 160)}`,
-                updated_at: nowIso,
-              })
-              .eq('account_id', accountId)
-              .eq('pipeline_id', pipelineId)
-              .eq('contact_id', targetContactId);
           } catch {
             // best-effort
           }
@@ -1859,36 +1845,17 @@ async function processTelegramUpdate(
                     ) || rawFbSender
                   : null;
                 const effectiveTeacher = fb.teacherName?.trim() || senderAsTeacher || null;
-                if (doneStage) {
-                  const { data: existingDeal } = await db
-                    .from('deals')
-                    .select('id, stage_id')
-                    .eq('account_id', accountId)
-                    .eq('pipeline_id', pipelineId)
-                    .eq('contact_id', picked.contactId)
-                    .limit(1)
-                    .maybeSingle();
-                  const curStage = stages.find((s) => s.id === existingDeal?.stage_id)?.name;
-                  if (
-                    existingDeal?.id &&
-                    (!curStage ||
-                      ['New Lead', 'Demo Booked', 'Demo Joined', 'Demo Not Joined'].includes(
-                        curStage
-                      ))
-                  ) {
-                    await db
-                      .from('deals')
-                      .update({ stage_id: doneStage.id, updated_at: new Date().toISOString() })
-                      .eq('id', existingDeal.id);
-                  }
-                }
+                const temp = score >= 7 ? 'hot' : score >= 4 ? 'warm' : 'cold';
+                const dealNote = `${pct}% ${temp.toUpperCase()} | ${effectiveTeacher ? `By ${effectiveTeacher} | ` : ''}${fb.summary || trimmedText}`.slice(0, 220);
 
                 await upsertContactCustomFields(db, accountId, picked.contactId, {
                   'Assigned Teacher': effectiveTeacher || undefined,
                   'ERP Status': 'Demo Done',
                 });
-                await applyStageTags(db, accountId, picked.contactId, 'Demo Done');
-                const temp = score >= 7 ? 'hot' : score >= 4 ? 'warm' : 'cold';
+                await moveStudentToDemoDone(db, accountId, picked.contactId, {
+                  note: dealNote,
+                  displayName: picked.label,
+                });
                 await updateLeadTemperature(db, accountId, picked.contactId, temp);
                 await db.from('contacts').update({ lead_score: pct }).eq('id', picked.contactId);
 
@@ -1901,15 +1868,6 @@ async function processTelegramUpdate(
                     author_type: 'agent',
                     note_text: noteStr,
                   });
-                  await db
-                    .from('deals')
-                    .update({
-                      notes: `${pct}% ${temp.toUpperCase()} | ${effectiveTeacher ? `By ${effectiveTeacher} | ` : ''}${fb.summary || trimmedText}`.slice(0, 220),
-                      updated_at: new Date().toISOString(),
-                    })
-                    .eq('account_id', accountId)
-                    .eq('pipeline_id', pipelineId)
-                    .eq('contact_id', picked.contactId);
                 } catch {
                   // best-effort
                 }

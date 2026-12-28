@@ -241,10 +241,99 @@ export async function applyStageTags(
   }
 
   for (const tagName of tagNames) {
-    const tagId = byLower.get(tagName.toLowerCase());
+    let tagId = byLower.get(tagName.toLowerCase());
+    if (!tagId) {
+      const { data: createdTag } = await db
+        .from('tags')
+        .insert({ account_id: accountId, name: tagName, color: '#10b981' })
+        .select('id')
+        .single();
+      tagId = createdTag?.id as string | undefined;
+      if (tagId) byLower.set(tagName.toLowerCase(), tagId);
+    }
     if (!tagId) continue;
     await addContactTagAndDispatch({ db, accountId, contactId, tagId });
   }
+}
+
+/**
+ * Moves a student's deal (in Students or Local pipeline, creating one in Students
+ * if missing) to "Demo Done" and applies Demo Done stage tags (DEMO_ATTENDED,
+ * ENROLLMENT_INTEREST).
+ */
+export async function moveStudentToDemoDone(
+  db: SupabaseClient,
+  accountId: string,
+  contactId: string,
+  opts?: { note?: string; displayName?: string }
+): Promise<void> {
+  const auditUserId = await resolveAuditUserId(db, accountId);
+  const nowIso = new Date().toISOString();
+
+  const [onlinePipe, localPipe] = await Promise.all([
+    ensureStudentsPipeline(db, accountId, auditUserId, 'online'),
+    ensureStudentsPipeline(db, accountId, auditUserId, 'local'),
+  ]);
+
+  const [{ data: onlineDeal }, { data: localDeal }] = await Promise.all([
+    db
+      .from('deals')
+      .select('id, stage_id')
+      .eq('account_id', accountId)
+      .eq('pipeline_id', onlinePipe.pipelineId)
+      .eq('contact_id', contactId)
+      .limit(1)
+      .maybeSingle(),
+    db
+      .from('deals')
+      .select('id, stage_id')
+      .eq('account_id', accountId)
+      .eq('pipeline_id', localPipe.pipelineId)
+      .eq('contact_id', contactId)
+      .limit(1)
+      .maybeSingle(),
+  ]);
+
+  const targetPipe = localDeal?.id && !onlineDeal?.id ? localPipe : onlinePipe;
+  const targetDeal = localDeal?.id && !onlineDeal?.id ? localDeal : onlineDeal;
+  const doneStage = targetPipe.stages.find((s) => s.name === 'Demo Done');
+
+  if (targetDeal?.id && doneStage) {
+    const curStage = targetPipe.stages.find((s) => s.id === targetDeal.stage_id)?.name;
+    const patch: Record<string, unknown> = { updated_at: nowIso };
+    if (
+      !curStage ||
+      ['New Lead', 'Demo Booked', 'Demo Joined', 'Demo Not Joined'].includes(curStage)
+    ) {
+      patch.stage_id = doneStage.id;
+    }
+    if (opts?.note) patch.notes = opts.note;
+    await db.from('deals').update(patch).eq('id', targetDeal.id);
+  } else if (!targetDeal?.id && doneStage) {
+    let title = opts?.displayName?.trim() || '';
+    if (!title) {
+      const { data: c } = await db
+        .from('contacts')
+        .select('name, phone')
+        .eq('id', contactId)
+        .maybeSingle();
+      title = c?.name || c?.phone || 'Student';
+    }
+    await db.from('deals').insert({
+      account_id: accountId,
+      user_id: auditUserId,
+      pipeline_id: onlinePipe.pipelineId,
+      stage_id: doneStage.id,
+      contact_id: contactId,
+      title,
+      value: 0,
+      currency: 'INR',
+      status: 'open',
+      notes: opts?.note || null,
+    });
+  }
+
+  await applyStageTags(db, accountId, contactId, 'Demo Done', 'online');
 }
 
 export interface UpsertStudentInput {
