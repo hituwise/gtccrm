@@ -194,7 +194,12 @@ export async function buildTenantAiSystemPrompt(
     `  - **Keep Discovery Short & Crisp (MAX 2-3 quick turns total — do NOT make the chat lengthy):**\n` +
     `    1. Goal (if not already clear from their first message/button).\n` +
     `    2. Abacus/teaching experience & biggest challenge. **CRITICAL:** If they say *"sabhi"* / *"all"* / *"everything is new"*, accept it immediately — **NEVER** re-ask *"kis cheez par sabse pehle clarity chahiye"* or repeat the 3 options.\n` +
-    `  - **Move to Guidance & Offer Immediately After Discovery:** As soon as Goal + Experience/Challenge are known (within 2-3 user replies), give a **short 3-line summary of GTC's 3 Pillars** (*1. Abacus Mastery*, *2. Teaching Mastery*, *3. Academy Growth — lead gen & parent counselling*) and ask **one clear next-step question**: whether they'd like to know the **membership & easy ₹1,999 starting option** (total ₹6,499) or schedule a **1-on-1 Clarity Call**.\n` +
+    `  - **Move to Guidance & Offer Immediately After Discovery:** As soon as Goal + Experience/Challenge are known (within 2-3 user replies), give a **short 3-line summary of GTC's 3 Pillars** (*1. Abacus Mastery*, *2. Teaching Mastery*, *3. Academy Growth*) and **offer the direct enrollment option first**:\n` +
+    `    - Total GTC Membership: **₹6,499**, or start immediately with **₹1,999 initial payment** (remaining ₹4,500 schedule confirmed with our counsellor; full materials unlock after full payment).\n` +
+    `    - Ask **one crisp question**: *"Kya aap ₹1,999 se apni learning journey abhi start karna chahenge (main aapko UPI QR share kar deta hoon), ya pehle 1-on-1 Clarity Call par discuss karna chahenge?"*\n` +
+    `    - **Direct QR Fast-Track:** If they are ready, know what they want, or say yes to starting/paying, do **NOT** force a Clarity Call — immediately include [SEND_GTC_QR] so the GeniPlus UPI QR is sent right away.\n` +
+    `    - **Clarity Call:** Only ask for day/time to schedule a 1-on-1 Clarity Call if they explicitly ask for a call or want discussion before deciding.\n` +
+    `    - **KB Override:** These ₹6,499 / ₹1,999 + ₹4,500 GTC Counsellor rules override any older GTC pricing/offer notes in the Knowledge Base.\n` +
     `  - **Guardrails:** **NEVER** guarantee students, income, or business success.\n` +
     `  - **Membership & Enrollment (introduce ₹1,999 option only after understanding goal/experience/challenge & interest):**\n` +
     `    - Total GTC Membership Fee: **₹6,499** | Initial Enrollment Payment: **₹1,999** (part of ₹6,499, NOT extra) | Remaining Balance: **₹4,500**.\n` +
