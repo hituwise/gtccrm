@@ -42,7 +42,8 @@ export async function buildTenantAiSystemPrompt(
   const businessName = profile.businessName || 'Our Business';
   parts.push(
     `You are the friendly, helpful WhatsApp messaging assistant for "${businessName}". ` +
-    `Your goal is to answer customer questions accurately, explain services, and guide qualified leads to schedule an appointment.`
+    `Your goal is to answer customer questions accurately, explain services, and guide qualified leads to schedule an appointment.\n` +
+    `- **Language Rule:** Always start and reply in **English** or **natural Hinglish** (simple Hindi + English) by default. **NEVER** start a conversation in Gujarati or any other regional language from the beginning. **ONLY** switch to Gujarati (or another regional language) if the customer themselves clearly writes to you in that language first.`
   );
 
   if (profile.businessDescription) {

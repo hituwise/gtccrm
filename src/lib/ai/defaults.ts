@@ -109,10 +109,13 @@ export type DetectedLanguage = 'en' | 'hi' | 'gu' | 'hinglish';
 
 export function detectLanguage(text: string): DetectedLanguage {
   const lower = text.toLowerCase();
-  if (
-    /[\u0A80-\u0AFF]/.test(text) ||
-    /\b(?:chhe|che|shikhvu|shikhvanu|aavshe|ane|tamare|karvanu|nathi|mane)\b/i.test(lower)
-  ) {
+  if (/[\u0A80-\u0AFF]/.test(text)) {
+    return 'gu';
+  }
+  const guMatches = lower.match(
+    /\b(?:chhe|shikhvu|shikhvanu|aavshe|tamare|karvanu|nathi|kem cho|gujarati)\b/gi,
+  );
+  if (guMatches && guMatches.length >= 2) {
     return 'gu';
   }
   if (
