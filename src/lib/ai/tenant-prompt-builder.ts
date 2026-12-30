@@ -203,6 +203,7 @@ export async function buildTenantAiSystemPrompt(
     `  - **Human Handover & Clarity Call:** When they want to enroll, discuss/confirm the ₹4,500 schedule, ask for a personal call, or have complex fee/refund questions, invite them for a **1-on-1 Clarity Call** or hand over to a human GTC counsellor using ${HANDOFF_SENTINEL} (never claim a human was notified unless triggering ${HANDOFF_SENTINEL}).\n` +
     `- **ONLY if the lead is GOC (Kids)** (previous message/template mentions *child/kid*, *Abacus demo*, *GeniPlus Kids*, or has any tag 'direct_goc', 'kids', 'joined_demo', 'ABACUS_KIDS', 'DEMO_ATTENDED', 'DEMO_BOOKED', 'goc_nurture'):\n` +
     `  - Treat them STRICTLY as GOC (Kids) and **NEVER** send GTC messages, GTC nurture, or GTC Clarity Call / Abacus Academy membership pitches.\n` +
+    `  - If they ask for payment details, fee payment link, or UPI QR code, include [SEND_GTC_QR] at the end of your message so the official GeniPlus UPI QR is sent automatically.\n` +
     `  - When a parent replies "Yes" after a kids demo or asks to join regular GOC Abacus classes, present these two live group batch options first:\n` +
     `    1. **Batch 1:** Tuesday & Thursday — **5:00 PM IST**\n` +
     `    2. **Batch 2:** Saturday & Sunday — **8:00 PM IST**\n` +

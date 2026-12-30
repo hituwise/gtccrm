@@ -592,33 +592,38 @@ Instructions:
         `${userMsg} ${messages.slice(-4).map((m) => m.content).join(' ')}`
       );
 
+    if (!isLocalLead && shouldSendGtcQr) {
+      try {
+        const { data: cfgRow } = await db
+          .from('ai_configs')
+          .select('business_profile')
+          .eq('account_id', accountId)
+          .maybeSingle();
+        const bp = (cfgRow?.business_profile ?? {}) as Record<string, string>;
+        const qrUrl = bp.gtcQrImageUrl?.trim();
+        const upiId = bp.gtcUpiId?.trim();
+        const upiName = bp.gtcUpiName?.trim();
+        if (qrUrl) {
+          const captionParts = ['Official GeniPlus UPI Payment QR'];
+          if (upiName) captionParts.push(`Payee: ${upiName}`);
+          if (upiId) captionParts.push(`UPI ID: ${upiId}`);
+          captionParts.push(
+            'Payment complete hone ke baad please apna UTR / Transaction Reference Number yahan share kar dijiye.'
+          );
+          await sendMessageToConversation(db, accountId, {
+            conversationId,
+            messageType: 'image',
+            mediaUrl: qrUrl,
+            contentText: captionParts.join('\n'),
+          });
+        }
+      } catch (qrErr) {
+        console.warn('[ai auto-reply] GeniPlus QR send failed:', qrErr);
+      }
+    }
+
     if (isGtcLead && !isLocalLead) {
       try {
-        if (shouldSendGtcQr) {
-          const { data: cfgRow } = await db
-            .from('ai_configs')
-            .select('business_profile')
-            .eq('account_id', accountId)
-            .maybeSingle();
-          const bp = (cfgRow?.business_profile ?? {}) as Record<string, string>;
-          const qrUrl = bp.gtcQrImageUrl?.trim();
-          const upiId = bp.gtcUpiId?.trim();
-          const upiName = bp.gtcUpiName?.trim();
-          if (qrUrl) {
-            const captionParts = ['Official GTC UPI Payment QR'];
-            if (upiName) captionParts.push(`Payee: ${upiName}`);
-            if (upiId) captionParts.push(`UPI ID: ${upiId}`);
-            captionParts.push(
-              'Payment complete hone ke baad please apna UTR / Transaction Reference Number yahan share kar dijiye.'
-            );
-            await sendMessageToConversation(db, accountId, {
-              conversationId,
-              messageType: 'image',
-              mediaUrl: qrUrl,
-              contentText: captionParts.join('\n'),
-            });
-          }
-        }
         await ensureContactHasTag(db, accountId, contactId, 'GTC_MEMBERSHIP_OFFER');
         if (/\b(?:enroll|join|membership|1999|6499|fee|fees|start|pass|option|pay)\b/i.test(userMsg)) {
           await ensureContactHasTag(db, accountId, contactId, 'GTC_ENROLLMENT_INTEREST');

@@ -541,10 +541,10 @@ export function AiConfig() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <QrCode className="h-4 w-4 text-primary" />
-              GTC UPI Payment Details &amp; QR Code
+              GeniPlus UPI Payment Details &amp; QR Code (GTC &amp; GOC)
             </CardTitle>
             <CardDescription>
-              Upload your official GTC UPI QR image and UPI ID. When a GTC lead asks for payment details or confirms enrollment, the AI automatically sends this QR code in WhatsApp chat.
+              Upload your official GeniPlus UPI QR image and UPI ID. When any GTC or GOC lead asks for payment details or confirms enrollment, the AI automatically sends this QR code in WhatsApp chat.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
