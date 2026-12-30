@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { Loader2, Sparkles, CheckCircle2, Trash2, Eye, EyeOff } from 'lucide-react';
+import { Loader2, Sparkles, CheckCircle2, Trash2, Eye, EyeOff, QrCode, Upload } from 'lucide-react';
+import { uploadAccountMedia, MEDIA_MAX_BYTES_BY_KIND } from '@/lib/storage/upload-media';
 import { useAuth } from '@/hooks/use-auth';
 import { canEditSettings } from '@/lib/auth/roles';
 import { Button } from '@/components/ui/button';
@@ -82,6 +83,8 @@ export function AiConfig() {
   const [handoffAgentId, setHandoffAgentId] = useState('');
   const [actionSystemEnabled, setActionSystemEnabled] = useState(true);
   const [productConfigs, setProductConfigs] = useState<Record<string, ProductActionConfig>>({});
+  const [businessProfile, setBusinessProfile] = useState<Record<string, string>>({});
+  const [uploadingQr, setUploadingQr] = useState(false);
   const [members, setMembers] = useState<AccountMember[]>([]);
 
   // Guard keyed on the account (not a bare boolean) so an in-place
@@ -116,6 +119,11 @@ export function AiConfig() {
         setEmbeddingsKeyEdited(false);
         if (data.action_system_enabled !== undefined) {
           setActionSystemEnabled(Boolean(data.action_system_enabled));
+        }
+        if (data.business_profile && typeof data.business_profile === 'object') {
+          setBusinessProfile(data.business_profile as Record<string, string>);
+        } else {
+          setBusinessProfile({});
         }
         if (data.product_configs && Object.keys(data.product_configs).length > 0) {
           setProductConfigs(data.product_configs);
@@ -184,6 +192,7 @@ export function AiConfig() {
     handoff_agent_id: handoffAgentId || null,
     action_system_enabled: actionSystemEnabled,
     product_configs: productConfigs,
+    business_profile: businessProfile,
   });
 
   const handleTest = async () => {
@@ -527,6 +536,107 @@ export function AiConfig() {
           onChangeProductConfigs={setProductConfigs}
           members={members}
         />
+
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <QrCode className="h-4 w-4 text-primary" />
+              GTC UPI Payment Details &amp; QR Code
+            </CardTitle>
+            <CardDescription>
+              Upload your official GTC UPI QR image and UPI ID. When a GTC lead asks for payment details or confirms enrollment, the AI automatically sends this QR code in WhatsApp chat.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label htmlFor="gtc-upi-id">Official UPI ID</Label>
+                <Input
+                  id="gtc-upi-id"
+                  value={businessProfile.gtcUpiId ?? ''}
+                  disabled={!canEdit}
+                  onChange={(e) =>
+                    setBusinessProfile((prev) => ({ ...prev, gtcUpiId: e.target.value }))
+                  }
+                  placeholder="e.g. geniplus@icici"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="gtc-upi-name">Account / Payee Name</Label>
+                <Input
+                  id="gtc-upi-name"
+                  value={businessProfile.gtcUpiName ?? ''}
+                  disabled={!canEdit}
+                  onChange={(e) =>
+                    setBusinessProfile((prev) => ({ ...prev, gtcUpiName: e.target.value }))
+                  }
+                  placeholder="e.g. Geniplus Kids Academy"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="gtc-qr-url">UPI QR Code Image</Label>
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  id="gtc-qr-url"
+                  className="flex-1"
+                  value={businessProfile.gtcQrImageUrl ?? ''}
+                  disabled={!canEdit}
+                  onChange={(e) =>
+                    setBusinessProfile((prev) => ({ ...prev, gtcQrImageUrl: e.target.value }))
+                  }
+                  placeholder="Upload QR image or paste public HTTPS image URL"
+                />
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-border bg-secondary px-3 py-2 text-xs font-medium hover:bg-secondary/80">
+                  {uploadingQr ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Upload className="h-3.5 w-3.5" />
+                  )}
+                  {uploadingQr ? 'Uploading...' : 'Upload QR'}
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    disabled={!canEdit || uploadingQr}
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      if (file.size > MEDIA_MAX_BYTES_BY_KIND.image) {
+                        toast.error('QR image must be under 5 MB');
+                        return;
+                      }
+                      setUploadingQr(true);
+                      try {
+                        const { publicUrl } = await uploadAccountMedia('chat-media', file);
+                        setBusinessProfile((prev) => ({ ...prev, gtcQrImageUrl: publicUrl }));
+                        toast.success('QR uploaded — click Save at the bottom to apply');
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : 'QR upload failed');
+                      } finally {
+                        setUploadingQr(false);
+                      }
+                    }}
+                  />
+                </label>
+              </div>
+              {businessProfile.gtcQrImageUrl ? (
+                <div className="mt-2 flex items-center gap-3 rounded-lg border border-border bg-muted/30 p-2.5">
+                  <img
+                    src={businessProfile.gtcQrImageUrl}
+                    alt="GTC UPI QR Preview"
+                    className="h-20 w-20 rounded border border-border object-contain bg-white"
+                  />
+                  <div className="text-xs text-muted-foreground">
+                    QR ready. Click <strong>Save</strong> at the bottom of this page to activate auto-sending in WhatsApp chat.
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          </CardContent>
+        </Card>
 
         <AiKnowledgeCard
           accountId={accountId}

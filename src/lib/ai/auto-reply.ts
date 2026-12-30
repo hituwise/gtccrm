@@ -26,6 +26,7 @@ import { analyzeCustomerIntent } from '@/lib/ai/actions/intent-detector'
 import type { ProductActionConfig, ProductKey } from '@/lib/ai/actions/types'
 import { getTenantProducts } from '@/lib/products/tenant-products'
 import { sendTelegramMessage } from '@/lib/telegram/notify'
+import { sendMessageToConversation } from '@/lib/whatsapp/send-message'
 import { ensureContactHasTag, ensureStudentForInterestTag } from '@/lib/students/sync'
 import { buildTenantAiSystemPrompt } from '@/lib/ai/tenant-prompt-builder'
 import { validateReplyOutput } from '@/lib/ai/validate'
@@ -560,19 +561,26 @@ Instructions:
       return;
     }
 
+    const shouldSendGtcQr =
+      effectiveText.includes('[SEND_GTC_QR]') ||
+      /\b(?:share\s+payment|payment\s+detail|qr\s*code|upi\s*id|send\s+qr|qr\s+bhejo|how\s+to\s+pay|pay\s+kaise|payment\s+link)\b/i.test(
+        userMsg
+      );
+    const cleanedReplyText = effectiveText.replace(/\[SEND_GTC_QR\]/gi, '').trim();
+
     await engineSendText({
       accountId,
       userId: configOwnerUserId,
       conversationId,
       contactId,
-      text: sanitizeCustomerResponse(effectiveText),
+      text: sanitizeCustomerResponse(cleanedReplyText || effectiveText),
       aiGenerated: true,
     });
 
     await markMessageReplied(db, conversationId, inboundMessageId);
 
     await persistConversationState(db, accountId, contactId, conversationId, {
-      lastBotMessage: effectiveText,
+      lastBotMessage: cleanedReplyText || effectiveText,
     });
 
     logDecision('AI_RESPONDED', { conversationId, accountId });
@@ -586,6 +594,31 @@ Instructions:
 
     if (isGtcLead && !isLocalLead) {
       try {
+        if (shouldSendGtcQr) {
+          const { data: cfgRow } = await db
+            .from('ai_configs')
+            .select('business_profile')
+            .eq('account_id', accountId)
+            .maybeSingle();
+          const bp = (cfgRow?.business_profile ?? {}) as Record<string, string>;
+          const qrUrl = bp.gtcQrImageUrl?.trim();
+          const upiId = bp.gtcUpiId?.trim();
+          const upiName = bp.gtcUpiName?.trim();
+          if (qrUrl) {
+            const captionParts = ['Official GTC UPI Payment QR'];
+            if (upiName) captionParts.push(`Payee: ${upiName}`);
+            if (upiId) captionParts.push(`UPI ID: ${upiId}`);
+            captionParts.push(
+              'Payment complete hone ke baad please apna UTR / Transaction Reference Number yahan share kar dijiye.'
+            );
+            await sendMessageToConversation(db, accountId, {
+              conversationId,
+              messageType: 'image',
+              mediaUrl: qrUrl,
+              contentText: captionParts.join('\n'),
+            });
+          }
+        }
         await ensureContactHasTag(db, accountId, contactId, 'GTC_MEMBERSHIP_OFFER');
         if (/\b(?:enroll|join|membership|1999|6499|fee|fees|start|pass|option|pay)\b/i.test(userMsg)) {
           await ensureContactHasTag(db, accountId, contactId, 'GTC_ENROLLMENT_INTEREST');
