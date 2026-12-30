@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { requireRole, toErrorResponse } from '@/lib/auth/account';
+import { ensureContactHasTag } from '@/lib/students/sync';
 import { resolveConversationByPhone } from '@/lib/whatsapp/resolve-conversation';
 
 function toE164(raw: string | undefined | null): string | null {
@@ -15,24 +16,43 @@ async function attachConversationIds<T extends { contact_id?: string | null }>(
   supabase: Awaited<ReturnType<typeof requireRole>>['supabase'],
   accountId: string,
   rows: T[]
-): Promise<Array<T & { conversation_id: string | null }>> {
+): Promise<Array<T & { conversation_id: string | null; tags: string[] }>> {
   const cids = Array.from(new Set(rows.map((r) => r.contact_id).filter(Boolean))) as string[];
   const convByContact = new Map<string, string>();
+  const tagsByContact = new Map<string, string[]>();
   if (cids.length > 0) {
-    const { data: convs } = await supabase
-      .from('conversations')
-      .select('id, contact_id')
-      .eq('account_id', accountId)
-      .in('contact_id', cids);
+    const [{ data: convs }, { data: ctags }] = await Promise.all([
+      supabase
+        .from('conversations')
+        .select('id, contact_id')
+        .eq('account_id', accountId)
+        .in('contact_id', cids),
+      supabase
+        .from('contact_tags')
+        .select('contact_id, tags(name)')
+        .in('contact_id', cids),
+    ]);
     for (const c of convs ?? []) {
       if (c.contact_id && !convByContact.has(c.contact_id)) {
         convByContact.set(c.contact_id, c.id);
+      }
+    }
+    for (const row of (ctags ?? []) as Array<{
+      contact_id: string;
+      tags: { name?: string } | Array<{ name?: string }> | null;
+    }>) {
+      const t = Array.isArray(row.tags) ? row.tags[0] : row.tags;
+      if (row.contact_id && t?.name) {
+        const list = tagsByContact.get(row.contact_id) ?? [];
+        list.push(t.name);
+        tagsByContact.set(row.contact_id, list);
       }
     }
   }
   return rows.map((r) => ({
     ...r,
     conversation_id: r.contact_id ? convByContact.get(r.contact_id) ?? null : null,
+    tags: r.contact_id ? tagsByContact.get(r.contact_id) ?? [] : [],
   }));
 }
 
@@ -177,6 +197,7 @@ export async function PATCH(request: Request) {
       followup_status?: string;
       team_notes?: string;
       enrolled?: boolean;
+      material_released?: boolean;
     } | null;
 
     if (!body?.id) {
@@ -198,6 +219,40 @@ export async function PATCH(request: Request) {
 
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 500 });
+    }
+
+    if (typeof body.material_released === 'boolean') {
+      let contactId = data.contact_id as string | null;
+      if (!contactId && data.phone) {
+        const e164 = toE164(data.phone as string);
+        if (e164) {
+          const resolved = await resolveConversationByPhone(supabase, accountId, e164, (data.name as string) || null);
+          contactId = resolved.contactId;
+          await supabase
+            .from('webinar_attendees')
+            .update({ contact_id: contactId })
+            .eq('id', data.id);
+        }
+      }
+      if (contactId) {
+        if (body.material_released) {
+          await ensureContactHasTag(supabase, accountId, contactId, 'MATERIAL_RELEASED');
+        } else {
+          const { data: matTag } = await supabase
+            .from('tags')
+            .select('id')
+            .eq('account_id', accountId)
+            .ilike('name', 'MATERIAL_RELEASED')
+            .maybeSingle();
+          if (matTag?.id) {
+            await supabase
+              .from('contact_tags')
+              .delete()
+              .eq('contact_id', contactId)
+              .eq('tag_id', matTag.id);
+          }
+        }
+      }
     }
 
     return NextResponse.json({ attendee: data });

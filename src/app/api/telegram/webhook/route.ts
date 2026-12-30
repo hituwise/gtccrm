@@ -14,6 +14,7 @@ import { DEFAULT_PRODUCT_CONFIGS, type ProductKey, type TenantProductConfig } fr
 import { findActiveBookingForContact } from '@/lib/calendar/booking-coordinator';
 import {
   applyStageTags,
+  ensureContactHasTag,
   ensureStudentsPipeline,
   moveStudentToDemoDone,
   syncStudentBookingToCalendar,
@@ -146,6 +147,103 @@ async function processTelegramUpdate(
     }
 
     const [action, conversationId] = (cb.data ?? '').split(':');
+    if (
+      (action === 'verify_gtc_1999' || action === 'verify_gtc_full') &&
+      conversationId
+    ) {
+      try {
+        const db = supabaseAdmin();
+        const contactId = conversationId;
+        const isFull = action === 'verify_gtc_full';
+        const paidAmount = isFull ? 6499 : 1999;
+        const { data: contact } = await db
+          .from('contacts')
+          .select('id, account_id, user_id, name, phone')
+          .eq('id', contactId)
+          .maybeSingle();
+
+        if (!contact) {
+          await answerCallback(cb.id, 'Contact not found.');
+          return NextResponse.json({ ok: true });
+        }
+
+        const { data: acc } = await db
+          .from('accounts')
+          .select('owner_user_id')
+          .eq('id', contact.account_id)
+          .maybeSingle();
+        const actorUserId = contact.user_id || acc?.owner_user_id;
+
+        const { data: existingPlan } = await db
+          .from('contact_payment_plans')
+          .select('id')
+          .eq('account_id', contact.account_id)
+          .eq('contact_id', contact.id)
+          .eq('program', 'GTC')
+          .neq('status', 'cancelled')
+          .limit(1)
+          .maybeSingle();
+
+        if (existingPlan?.id) {
+          await db
+            .from('contact_payment_plans')
+            .update({
+              plan_name: 'GTC Membership',
+              total_amount: 6499,
+              paid_amount: paidAmount,
+              status: isFull ? 'paid' : 'partial',
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', existingPlan.id);
+        } else if (actorUserId) {
+          await db.from('contact_payment_plans').insert({
+            account_id: contact.account_id,
+            contact_id: contact.id,
+            user_id: actorUserId,
+            program: 'GTC',
+            plan_name: 'GTC Membership',
+            total_amount: 6499,
+            paid_amount: paidAmount,
+            status: isFull ? 'paid' : 'partial',
+          });
+        }
+
+        if (actorUserId) {
+          await syncContactDealWithPaymentPlan(db, contact.account_id, contact.id, actorUserId);
+        }
+
+        await ensureContactHasTag(db, contact.account_id, contact.id, 'GTC_PAYMENT_VERIFIED');
+        if (isFull) {
+          await ensureContactHasTag(db, contact.account_id, contact.id, 'GTC_FULL_PAID');
+        } else {
+          await Promise.all([
+            ensureContactHasTag(db, contact.account_id, contact.id, 'GTC_1999_PAID'),
+            ensureContactHasTag(db, contact.account_id, contact.id, 'BALANCE_PENDING'),
+          ]);
+        }
+
+        await db
+          .from('webinar_attendees')
+          .update({ enrolled: true, updated_at: new Date().toISOString() })
+          .eq('account_id', contact.account_id)
+          .eq('contact_id', contact.id);
+
+        await answerCallback(cb.id, isFull ? 'Verified Full ₹6,499!' : 'Verified ₹1,999 Pass!');
+        if (chatId) {
+          await sendTelegramMessage(
+            isFull
+              ? `✅ Full GTC Payment Verified (₹6,499) for ${contact.name || contact.phone}\n🏷️ Tags: GTC_PAYMENT_VERIFIED, GTC_FULL_PAID\n📊 Deal & Dashboard revenue updated (₹0 pending).`
+              : `✅ Initial GTC Payment Verified (₹1,999) for ${contact.name || contact.phone}\n🏷️ Tags: GTC_PAYMENT_VERIFIED, GTC_1999_PAID, BALANCE_PENDING\n📊 Deal & Dashboard updated (₹1,999 collected / ₹4,500 pending).`,
+            chatId
+          );
+        }
+      } catch (err) {
+        console.error('[telegram/webhook] verify_gtc error:', err);
+        await answerCallback(cb.id, 'Verification failed.');
+      }
+      return NextResponse.json({ ok: true });
+    }
+
     if (
       (action === 'approve' || action === 'disapprove') &&
       conversationId

@@ -25,6 +25,8 @@ import {
 import { analyzeCustomerIntent } from '@/lib/ai/actions/intent-detector'
 import type { ProductActionConfig, ProductKey } from '@/lib/ai/actions/types'
 import { getTenantProducts } from '@/lib/products/tenant-products'
+import { sendTelegramMessage } from '@/lib/telegram/notify'
+import { ensureContactHasTag, ensureStudentForInterestTag } from '@/lib/students/sync'
 import { buildTenantAiSystemPrompt } from '@/lib/ai/tenant-prompt-builder'
 import { validateReplyOutput } from '@/lib/ai/validate'
 import { persistConversationState, getPersistedConversationState } from '@/lib/ai/conversation-state'
@@ -156,12 +158,64 @@ export async function dispatchInboundToAiReply(
     // Check for Google Calendar Demo / Call booking intent with email
     const userMsg = latestUserMessage(messages)
 
+    // Detect whether this contact is a Local / Offline Abacus lead (Manjalpur / Tarsali)
+    let isLocalLead = false;
+    try {
+      const { data: cTags } = await db
+        .from('contact_tags')
+        .select('tags(name)')
+        .eq('contact_id', contactId);
+      const tagNames = ((cTags ?? []) as Array<{ tags: { name?: string } | Array<{ name?: string }> | null }>)
+        .map((r) => (Array.isArray(r.tags) ? r.tags[0]?.name : r.tags?.name) ?? '')
+        .map((n) => n.trim().toLowerCase());
+      isLocalLead = tagNames.includes('local_lead') || tagNames.includes('local_nurture');
+
+      if (!isLocalLead && userMsg) {
+        const lowerMsg = userMsg.toLowerCase();
+        const hasLocalKeyword =
+          lowerMsg.includes('manjalpur') ||
+          lowerMsg.includes('tarsali') ||
+          lowerMsg.includes('offline demo') ||
+          lowerMsg.includes('local demo') ||
+          lowerMsg.includes('offline abacus') ||
+          lowerMsg.includes('offline class');
+        if (hasLocalKeyword) {
+          isLocalLead = true;
+          const { data: existingTag } = await db
+            .from('tags')
+            .select('id')
+            .eq('account_id', accountId)
+            .ilike('name', 'local_lead')
+            .limit(1)
+            .maybeSingle();
+          let localTagId = existingTag?.id as string | undefined;
+          if (!localTagId) {
+            const { data: createdTag } = await db
+              .from('tags')
+              .insert({ account_id: accountId, name: 'local_lead', color: '#0ea5e9' })
+              .select('id')
+              .single();
+            localTagId = createdTag?.id as string | undefined;
+          }
+          if (localTagId) {
+            await db
+              .from('contact_tags')
+              .upsert({ contact_id: contactId, tag_id: localTagId }, { onConflict: 'contact_id,tag_id' });
+          }
+          await ensureStudentForInterestTag(db, accountId, contactId, 'local_lead');
+        }
+      }
+    } catch {
+      // Non-fatal: continue with default online flow
+    }
+
     // Load active tenant products/services for action routing and AI context
     const tenantCatalogue = await getTenantProducts(db, accountId, { fallbackToSeedIfGeniplus: true });
     let actionPipelineResult: Awaited<ReturnType<typeof runAiActionPipeline>> | undefined = undefined;
 
     // Execute the Action System (CRM tagging, scoring, lead routing, milestone notes, calendar availability & booking)
-    if (config.actionSystemEnabled !== false && userMsg) {
+    // Skip online calendar/Zoom booking pipeline for Local / Offline centre leads
+    if (!isLocalLead && config.actionSystemEnabled !== false && userMsg) {
       try {
         const intents = analyzeCustomerIntent({
           currentText: userMsg,
@@ -333,7 +387,17 @@ export async function dispatchInboundToAiReply(
 
     // If calendar slots were looked up, supply them as grounded context for the LLM
     let calendarContext = '';
-    if (actionPipelineResult?.calendarResult?.action === 'get_available_slots' && actionPipelineResult.calendarResult.slots?.length) {
+    if (isLocalLead) {
+      calendarContext = `\n\n[LOCAL / OFFLINE DEMO MODE — VADODARA CENTRES]:
+This parent is inquiring about **Offline Abacus Classes in Vadodara** (NOT online Zoom classes).
+- **Manjalpur Centre Fixed Demo Slots:** Thursday & Friday, 6:00 PM – 7:00 PM
+- **Tarsali Centre Fixed Demo Slots:** Saturday 6:00 PM – 7:00 PM, and Sunday 10:00 AM – 11:00 AM
+Instructions:
+1. Do NOT send any Zoom link or online demo link unless the parent explicitly asks for online classes.
+2. If you do not yet know which centre they prefer, ask them whether they want **Manjalpur** or **Tarsali**.
+3. Offer ONLY the 2 fixed demo days/timings for their chosen centre and ask which day they would like to attend.
+4. Once they confirm a day, warmly confirm their free offline demo seat and let them know our local team will share the exact centre address and reminder.`;
+    } else if (actionPipelineResult?.calendarResult?.action === 'get_available_slots' && actionPipelineResult.calendarResult.slots?.length) {
       const slotList = actionPipelineResult.calendarResult.slots.map((s) => `• ${s.humanText}`).join('\n');
       calendarContext = `\n\n[AVAILABLE APPOINTMENT SLOTS FROM CALENDAR]:\n${slotList}\nPlease offer these specific slots politely and ask the customer which one works best for them.`;
     }
@@ -512,6 +576,69 @@ export async function dispatchInboundToAiReply(
     });
 
     logDecision('AI_RESPONDED', { conversationId, accountId });
+
+    const isGtcLead =
+      actionPipelineResult?.productKey === 'GTC' ||
+      tagNames.some((t) => /^(?:gtc_nurture|gtc_interest|gtc_webinar|gtc_membership_offer)/i.test(t)) ||
+      /\b(?:gtc|abacus academy|teacher community|1999|6499)\b/i.test(
+        `${userMsg} ${messages.slice(-4).map((m) => m.content).join(' ')}`
+      );
+
+    if (isGtcLead && !isLocalLead) {
+      try {
+        await ensureContactHasTag(db, accountId, contactId, 'GTC_MEMBERSHIP_OFFER');
+        if (/\b(?:enroll|join|membership|1999|6499|fee|fees|start|pass|option|pay)\b/i.test(userMsg)) {
+          await ensureContactHasTag(db, accountId, contactId, 'GTC_ENROLLMENT_INTEREST');
+        }
+        const looksLikeUtrOrPayment =
+          /\b(?:utr|txn|ref(?:erence)?|upi|transaction)\b.*\b[a-z0-9]{8,20}\b/i.test(userMsg) ||
+          /\b\d{12}\b/.test(userMsg) ||
+          /\b(?:paid|payment\s+done|sent\s+(?:1999|6499|money|upi)|screenshot)\b/i.test(userMsg);
+        if (looksLikeUtrOrPayment) {
+          await ensureContactHasTag(db, accountId, contactId, 'PAYMENT_SUBMITTED');
+          const { data: cInfo } = await db
+            .from('contacts')
+            .select('name, phone')
+            .eq('id', contactId)
+            .maybeSingle();
+          const token = process.env.TELEGRAM_BOT_TOKEN;
+          const chatIds = (process.env.TELEGRAM_CHAT_ID || '')
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (token && chatIds.length > 0) {
+            const alertMsg = [
+              `💳 GTC Payment / UTR Submitted`,
+              `Lead: ${cInfo?.name || 'Unknown'} (${cInfo?.phone || 'no phone'})`,
+              `Message: "${userMsg.slice(0, 220)}"`,
+              `Click below once Accounts verifies the transaction:`,
+            ].join('\n');
+            for (const cid of chatIds) {
+              await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  chat_id: cid,
+                  text: alertMsg,
+                  reply_markup: {
+                    inline_keyboard: [[
+                      { text: '✅ Verify ₹1,999', callback_data: `verify_gtc_1999:${contactId}` },
+                      { text: '✅ Verify Full ₹6,499', callback_data: `verify_gtc_full:${contactId}` },
+                    ]],
+                  },
+                }),
+              }).catch(() => {});
+            }
+          } else {
+            await sendTelegramMessage(
+              `💳 GTC Payment/UTR Submitted by ${cInfo?.name || contactId} (${cInfo?.phone || 'no phone'}): "${userMsg.slice(0, 180)}"`
+            ).catch(() => {});
+          }
+        }
+      } catch (gtcTagErr) {
+        console.warn('[ai auto-reply] GTC tagging failed:', gtcTagErr);
+      }
+    }
 
     if (
       actionPipelineResult?.calendarResult ||

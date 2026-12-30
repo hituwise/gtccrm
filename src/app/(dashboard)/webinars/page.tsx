@@ -8,6 +8,7 @@ import {
   Download,
   IndianRupee,
   MessageSquare,
+  PackageCheck,
   RefreshCw,
   Search,
   StickyNote,
@@ -58,6 +59,7 @@ interface WebinarAttendee {
   remark: string;
   followup_status: string;
   team_notes: string;
+  tags?: string[];
   webinars?: { event_id: string; event_date: string; title: string } | null;
 }
 
@@ -165,7 +167,12 @@ export default function WebinarsPage() {
 
   const updateRow = async (
     id: string,
-    patch: { followup_status?: string; team_notes?: string; enrolled?: boolean }
+    patch: {
+      followup_status?: string;
+      team_notes?: string;
+      enrolled?: boolean;
+      material_released?: boolean;
+    }
   ) => {
     setSavingId(id);
     try {
@@ -176,7 +183,17 @@ export default function WebinarsPage() {
       });
       if (!res.ok) throw new Error(`Failed to save (${res.status})`);
       const { attendee } = await res.json();
-      setAttendees((prev) => prev.map((r) => (r.id === id ? { ...r, ...attendee } : r)));
+      setAttendees((prev) =>
+        prev.map((r) => {
+          if (r.id !== id) return r;
+          let nextTags = r.tags ?? [];
+          if (typeof patch.material_released === "boolean") {
+            const without = nextTags.filter((t) => t.toUpperCase() !== "MATERIAL_RELEASED");
+            nextTags = patch.material_released ? [...without, "MATERIAL_RELEASED"] : without;
+          }
+          return { ...r, ...attendee, tags: nextTags };
+        })
+      );
       toast.success("Saved");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Save failed");
@@ -215,10 +232,14 @@ export default function WebinarsPage() {
     let dropped = 0;
     let noshow = 0;
     let enrolled = 0;
+    let materialsReleased = 0;
     let attended = 0;
     let sumMins = 0;
     for (const r of attendees) {
       if (r.enrolled) enrolled++;
+      if ((r.tags ?? []).some((t) => t.toUpperCase() === "MATERIAL_RELEASED")) {
+        materialsReleased++;
+      }
       if (r.watch_minutes >= 10) {
         attended++;
         sumMins += Number(r.watch_minutes);
@@ -239,6 +260,7 @@ export default function WebinarsPage() {
       dropped,
       noshow,
       enrolled,
+      materialsReleased,
     };
   }, [attendees]);
 
@@ -404,9 +426,12 @@ export default function WebinarsPage() {
           <div className="mt-1 text-2xl font-semibold">{counts.avgMins} min</div>
         </div>
         <div className="rounded-xl border border-border bg-card p-4">
-          <div className="text-xs text-muted-foreground">Hot (≥75%) / Enrolled</div>
+          <div className="text-xs text-muted-foreground">Hot / Enrolled / Materials</div>
           <div className="mt-1 text-2xl font-semibold text-emerald-400">
-            {counts.hot} <span className="text-sm font-normal text-muted-foreground">/ {counts.enrolled} enrolled</span>
+            {counts.hot}{" "}
+            <span className="text-sm font-normal text-muted-foreground">
+              / {counts.enrolled} enrolled · {counts.materialsReleased} materials
+            </span>
           </div>
         </div>
       </div>
@@ -593,6 +618,32 @@ export default function WebinarsPage() {
                           >
                             <IndianRupee className="h-3.5 w-3.5 text-emerald-400" />
                             Pay
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingId === row.id}
+                            onClick={() => {
+                              const isSent = (row.tags ?? []).some(
+                                (t) => t.toUpperCase() === "MATERIAL_RELEASED"
+                              );
+                              void updateRow(row.id, { material_released: !isSent });
+                            }}
+                            className={cn(
+                              "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium transition-colors",
+                              (row.tags ?? []).some(
+                                (t) => t.toUpperCase() === "MATERIAL_RELEASED"
+                              )
+                                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                                : "border-border bg-background hover:bg-muted"
+                            )}
+                            title="Toggle Material Released"
+                          >
+                            <PackageCheck className="h-3.5 w-3.5" />
+                            {(row.tags ?? []).some(
+                              (t) => t.toUpperCase() === "MATERIAL_RELEASED"
+                            )
+                              ? "Material Sent"
+                              : "Material"}
                           </button>
                         </>
                       ) : null}
