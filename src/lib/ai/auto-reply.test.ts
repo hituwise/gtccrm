@@ -191,6 +191,22 @@ describe('dispatchInboundToAiReply — eligibility gates', () => {
     expect(h.engineSendText).not.toHaveBeenCalled()
   })
 
+  it('auto-resumes on interactive button tap when no human agent is assigned', async () => {
+    h.state.conv = {
+      assigned_agent_id: null,
+      ai_autoreply_disabled: true,
+      ai_reply_count: 0,
+      ai_handoff_summary: '🤖 AI agent handed off without replying.',
+    }
+    await dispatchInboundToAiReply({
+      ...ARGS,
+      interactiveReplyId: 'btn-yes-guide-me',
+      interactiveLabel: 'Yes, Guide Me',
+    })
+    expect(h.generateReply).toHaveBeenCalledTimes(1)
+    expect(h.engineSendText).toHaveBeenCalledTimes(1)
+  })
+
   it('skips when the per-conversation cap is reached', async () => {
     h.state.conv = {
       assigned_agent_id: null,

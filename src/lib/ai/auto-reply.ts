@@ -96,10 +96,29 @@ export async function dispatchInboundToAiReply(
 
     const { data: conv, error: convErr } = await db
       .from('conversations')
-      .select('assigned_agent_id, ai_autoreply_disabled, ai_reply_count')
+      .select('assigned_agent_id, ai_autoreply_disabled, ai_reply_count, ai_handoff_summary')
       .eq('id', conversationId)
       .maybeSingle()
     if (convErr || !conv) return
+
+    // If a customer taps an interactive template button (e.g. "Yes, Guide Me" /
+    // "Need Clarity / Details") and no human agent is assigned (and they did
+    // not opt out), auto-resume AI so the button tap isn't silently dropped.
+    const isOptedOutHandoff = Boolean(
+      conv.ai_handoff_summary?.toLowerCase().includes('opted out'),
+    )
+    if (
+      conv.ai_autoreply_disabled &&
+      !conv.assigned_agent_id &&
+      !isOptedOutHandoff &&
+      args.interactiveReplyId
+    ) {
+      await db
+        .from('conversations')
+        .update({ ai_autoreply_disabled: false, ai_handoff_summary: null })
+        .eq('id', conversationId)
+      conv.ai_autoreply_disabled = false
+    }
 
     // Human handoff is authoritative: if assigned_agent_id exists OR
     // ai_autoreply_disabled=true, do not invoke AI.
@@ -161,12 +180,13 @@ export async function dispatchInboundToAiReply(
 
     // Detect whether this contact is a Local / Offline Abacus lead (Manjalpur / Tarsali)
     let isLocalLead = false;
+    let tagNames: string[] = [];
     try {
       const { data: cTags } = await db
         .from('contact_tags')
         .select('tags(name)')
         .eq('contact_id', contactId);
-      const tagNames = ((cTags ?? []) as Array<{ tags: { name?: string } | Array<{ name?: string }> | null }>)
+      tagNames = ((cTags ?? []) as Array<{ tags: { name?: string } | Array<{ name?: string }> | null }>)
         .map((r) => (Array.isArray(r.tags) ? r.tags[0]?.name : r.tags?.name) ?? '')
         .map((n) => n.trim().toLowerCase());
       isLocalLead = tagNames.includes('local_lead') || tagNames.includes('local_nurture');

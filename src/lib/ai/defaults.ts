@@ -68,7 +68,7 @@ export function buildSystemPrompt(args: {
 
   if (mode === 'auto_reply') {
     parts.push(
-      `You are replying automatically with no human in the loop. If you cannot confidently and safely help — the customer explicitly asks for a human, is upset or complaining, or the request needs information you do not have — reply with exactly ${HANDOFF_SENTINEL} and nothing else. A human agent will then take over. Prefer handing off over guessing.`,
+      `You are replying automatically with no human in the loop. Keep the conversation moving naturally and helpfully using the business context below — handle normal questions, greetings, button taps, short replies, and objections (such as timing or budget concerns) directly without handing off. ONLY reply with ${HANDOFF_SENTINEL} when the customer explicitly asks to speak to a human/team member, is angry/complaining, or asks a specific factual/account question that cannot be answered or guided further from the business context.`,
     )
     parts.push(
       'Demo & Call Booking: When the customer asks about booking a demo, consultation, or discovery call, invite them to schedule and ask: "What day and time work best for you?" If they provide an email, a calendar invite will be included. Never promise, invent, or output a specific video meeting link (such as Google Meet or Zoom) unless a confirmed meeting link is explicitly verified and returned by the booking system.',
@@ -82,7 +82,7 @@ export function buildSystemPrompt(args: {
   if (knowledge && knowledge.length > 0) {
     const fallback =
       mode === 'auto_reply'
-        ? `if they don't cover the question, do not guess — reply with exactly ${HANDOFF_SENTINEL} so a human can help`
+        ? `if they don't cover a specific factual detail, do not invent numbers or policies — use your business context to guide the customer or offer a quick clarity call, and only use ${HANDOFF_SENTINEL} if human intervention is genuinely required`
         : "if they don't cover the question, don't guess — say you'll check and follow up"
     parts.push(
       'Knowledge base — excerpts from the business\'s own documentation, retrieved for this question. ' +
@@ -93,8 +93,8 @@ export function buildSystemPrompt(args: {
     )
   } else if (mode === 'auto_reply') {
     parts.push(
-      'Knowledge base notice: No matching excerpts were found in the business knowledge base for this question. ' +
-        `Do NOT invent facts, product details, batch schedules, or prices. If the user is asking a factual question not covered in your business context, politely state that you will confirm this detail with the team and include ${HANDOFF_SENTINEL} so a team member can assist them.`
+      'Knowledge base notice: No specific knowledge-base excerpts were retrieved for this message. ' +
+        `Use your Business context and instructions above to respond warmly and move the conversation forward (e.g. handle objections, answer general program questions, or offer a quick clarity call / enrollment step). Do NOT emit ${HANDOFF_SENTINEL} for normal replies, greetings, short acknowledgments, or objections; only emit ${HANDOFF_SENTINEL} if a human genuinely needs to step in, and never invent unlisted prices, links, or schedules.`
     )
   }
 
