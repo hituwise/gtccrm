@@ -96,29 +96,10 @@ export async function dispatchInboundToAiReply(
 
     const { data: conv, error: convErr } = await db
       .from('conversations')
-      .select('assigned_agent_id, ai_autoreply_disabled, ai_reply_count, ai_handoff_summary')
+      .select('assigned_agent_id, ai_autoreply_disabled, ai_reply_count')
       .eq('id', conversationId)
       .maybeSingle()
     if (convErr || !conv) return
-
-    // If a customer taps an interactive template button (e.g. "Yes, Guide Me" /
-    // "Need Clarity / Details") and no human agent is assigned (and they did
-    // not opt out), auto-resume AI so the button tap isn't silently dropped.
-    const isOptedOutHandoff = Boolean(
-      conv.ai_handoff_summary?.toLowerCase().includes('opted out'),
-    )
-    if (
-      conv.ai_autoreply_disabled &&
-      !conv.assigned_agent_id &&
-      !isOptedOutHandoff &&
-      args.interactiveReplyId
-    ) {
-      await db
-        .from('conversations')
-        .update({ ai_autoreply_disabled: false, ai_handoff_summary: null })
-        .eq('id', conversationId)
-      conv.ai_autoreply_disabled = false
-    }
 
     // Human handoff is authoritative: if assigned_agent_id exists OR
     // ai_autoreply_disabled=true, do not invoke AI.
@@ -180,13 +161,12 @@ export async function dispatchInboundToAiReply(
 
     // Detect whether this contact is a Local / Offline Abacus lead (Manjalpur / Tarsali)
     let isLocalLead = false;
-    let tagNames: string[] = [];
     try {
       const { data: cTags } = await db
         .from('contact_tags')
         .select('tags(name)')
         .eq('contact_id', contactId);
-      tagNames = ((cTags ?? []) as Array<{ tags: { name?: string } | Array<{ name?: string }> | null }>)
+      const tagNames = ((cTags ?? []) as Array<{ tags: { name?: string } | Array<{ name?: string }> | null }>)
         .map((r) => (Array.isArray(r.tags) ? r.tags[0]?.name : r.tags?.name) ?? '')
         .map((n) => n.trim().toLowerCase());
       isLocalLead = tagNames.includes('local_lead') || tagNames.includes('local_nurture');
@@ -423,8 +403,50 @@ Instructions:
       calendarContext = `\n\n[AVAILABLE APPOINTMENT SLOTS FROM CALENDAR]:\n${slotList}\nPlease offer these specific slots politely and ask the customer which one works best for them.`;
     }
 
+    // Load known contact/form details so AI confirms existing info instead of re-asking
+    let knownContactContext = '';
+    try {
+      const [{ data: cInfo }, { data: cVals }] = await Promise.all([
+        db.from('contacts').select('name, email').eq('id', contactId).maybeSingle(),
+        db
+          .from('contact_custom_values')
+          .select('value, custom_fields(field_name)')
+          .eq('contact_id', contactId),
+      ]);
+      let childName = '';
+      let childAge = '';
+      for (const row of (cVals ?? []) as Array<{
+        value: string;
+        custom_fields: { field_name?: string } | Array<{ field_name?: string }> | null;
+      }>) {
+        const cf = Array.isArray(row.custom_fields) ? row.custom_fields[0] : row.custom_fields;
+        const fname = cf?.field_name?.trim().toLowerCase();
+        if (fname === 'child name' && row.value?.trim()) {
+          childName = row.value.trim();
+        }
+        if (fname === 'child age' && row.value?.trim()) {
+          childAge = row.value.trim();
+        }
+      }
+      const pName = cInfo?.name?.trim() || '';
+      const pEmail = cInfo?.email?.trim() || '';
+      if (pName || childName || childAge || pEmail) {
+        const lines = ['[KNOWN CUSTOMER DETAILS FROM FORM / CRM]:'];
+        if (pName) lines.push(`- Parent / Contact Name: ${pName}`);
+        if (childName) lines.push(`- Child Name: ${childName}`);
+        if (childAge) lines.push(`- Child Age: ${childAge}`);
+        if (pEmail) lines.push(`- Email: ${pEmail}`);
+        lines.push(
+          'CRITICAL RULE: Do NOT ask the customer to re-enter details we ALREADY have above! Instead, confirm them briefly (e.g. "Is this demo for <Child Name> (age <Child Age>) and should we send the invite to <Email>?") and ONLY ask for any detail that is missing.'
+        );
+        knownContactContext = `\n\n${lines.join('\n')}`;
+      }
+    } catch {
+      // best-effort
+    }
+
     const systemPrompt = buildSystemPrompt({
-      userPrompt: tenantAiContext.systemPrompt + calendarContext,
+      userPrompt: tenantAiContext.systemPrompt + knownContactContext + calendarContext,
       mode: 'auto_reply',
       knowledge,
     });
