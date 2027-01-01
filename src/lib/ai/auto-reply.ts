@@ -161,12 +161,13 @@ export async function dispatchInboundToAiReply(
 
     // Detect whether this contact is a Local / Offline Abacus lead (Manjalpur / Tarsali)
     let isLocalLead = false;
+    let tagNames: string[] = [];
     try {
       const { data: cTags } = await db
         .from('contact_tags')
         .select('tags(name)')
         .eq('contact_id', contactId);
-      const tagNames = ((cTags ?? []) as Array<{ tags: { name?: string } | Array<{ name?: string }> | null }>)
+      tagNames = ((cTags ?? []) as Array<{ tags: { name?: string } | Array<{ name?: string }> | null }>)
         .map((r) => (Array.isArray(r.tags) ? r.tags[0]?.name : r.tags?.name) ?? '')
         .map((n) => n.trim().toLowerCase());
       isLocalLead = tagNames.includes('local_lead') || tagNames.includes('local_nurture');
