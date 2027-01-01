@@ -611,6 +611,59 @@ export async function ensureStudentForInterestTag(
         .maybeSingle();
       if (localDeal?.id) return;
     }
+
+    // Only auto-add to Students tab if the contact is actually about a child/kids demo
+    // (keep GTC / webinar / general leads in Inbox & Webinars unless they ask about a child)
+    const [{ data: cTags }, { data: cVals }, { data: conv }] = await Promise.all([
+      db.from('contact_tags').select('tags(name)').eq('contact_id', contactId),
+      db.from('contact_custom_values').select('value, custom_fields(field_name)').eq('contact_id', contactId),
+      db
+        .from('conversations')
+        .select('id')
+        .eq('account_id', accountId)
+        .eq('contact_id', contactId)
+        .order('updated_at', { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+    ]);
+
+    const existingTagNames = ((cTags ?? []) as Array<{ tags: { name?: string } | Array<{ name?: string }> | null }>)
+      .map((r) => (Array.isArray(r.tags) ? r.tags[0]?.name : r.tags?.name) ?? '')
+      .map((n) => n.trim().toLowerCase());
+
+    const isGtcOrWebinarLead = existingTagNames.some((n) =>
+      /^(?:gtc_nurture|gtc_interest|gtc_webinar|gtc_membership_offer|gtc_enrollment_interest|gtc_1999_paid|gtc_full_paid|gtc_payment_verified)/.test(n)
+    );
+
+    const hasChildField = ((cVals ?? []) as Array<{ value?: string; custom_fields: { field_name?: string } | Array<{ field_name?: string }> | null }>).some(
+      (r) => {
+        const cf = Array.isArray(r.custom_fields) ? r.custom_fields[0] : r.custom_fields;
+        const fn = cf?.field_name?.trim().toLowerCase();
+        return (fn === 'child name' || fn === 'child age') && Boolean(r.value?.trim());
+      }
+    );
+
+    let hasChildMessageIntent = false;
+    if (!hasChildField && conv?.id) {
+      const { data: recentMsgs } = await db
+        .from('messages')
+        .select('content_text')
+        .eq('conversation_id', conv.id)
+        .eq('sender_type', 'customer')
+        .order('created_at', { ascending: false })
+        .limit(5);
+      const joined = (recentMsgs ?? []).map((m) => m.content_text || '').join(' ');
+      hasChildMessageIntent = /\b(?:child|kid|kids|son|daughter|bacha|bachche|bachcha|bete|beti|yr|year|years|age|std|grade|goc|kids\s+demo|demo\s+for\s+my)\b/i.test(
+        joined
+      );
+    }
+
+    if (isGtcOrWebinarLead && !hasChildField && !hasChildMessageIntent) {
+      return;
+    }
+    if (!hasChildField && !hasChildMessageIntent && lowerTag !== 'demo_requested') {
+      return;
+    }
   }
 
   const mode: StudentPipelineMode = isLocalTag ? 'local' : 'online';
