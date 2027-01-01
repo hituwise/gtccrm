@@ -644,6 +644,7 @@ export async function ensureStudentForInterestTag(
     );
 
     let hasChildMessageIntent = false;
+    let hasTeacherTrainingDemoOnly = false;
     if (!hasChildField && conv?.id) {
       const { data: recentMsgs } = await db
         .from('messages')
@@ -656,12 +657,18 @@ export async function ensureStudentForInterestTag(
       hasChildMessageIntent = /\b(?:child|kid|kids|son|daughter|bacha|bachche|bachcha|bete|beti|yr|year|years|age|std|grade|goc|kids\s+demo|demo\s+for\s+my)\b/i.test(
         joined
       );
+      hasTeacherTrainingDemoOnly =
+        /\b(?:teacher\s*training|gtc|academy|trainer|demo\s*video)\b/i.test(joined) &&
+        !hasChildMessageIntent;
     }
 
+    if (hasTeacherTrainingDemoOnly) {
+      return;
+    }
     if (isGtcOrWebinarLead && !hasChildField && !hasChildMessageIntent) {
       return;
     }
-    if (!hasChildField && !hasChildMessageIntent && lowerTag !== 'demo_requested') {
+    if (!hasChildField && !hasChildMessageIntent) {
       return;
     }
   }

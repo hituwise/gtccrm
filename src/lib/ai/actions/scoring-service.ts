@@ -73,9 +73,8 @@ export async function applyScoringSignals(args: {
   const newScore = Math.min(100, Math.max(0, currentScore + pointsDelta));
   const updatedEvents = Array.from(new Set([...currentEvents, ...freshSignals]));
 
-  // 4. Derive temperature: high-intent signals (demo request, booking, appointment confirmation) are always HOT
+  // 4. Derive temperature: only actual booking, confirmation, or payment/join intent is HOT (mere demo/call inquiry stays WARM)
   const highIntentSignals: ScoringSignal[] = [
-    'requests_demo_or_call',
     'books_demo_or_call',
     'confirms_appointment',
     'ready_to_join',

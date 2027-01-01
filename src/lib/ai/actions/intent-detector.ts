@@ -555,26 +555,30 @@ export function analyzeCustomerIntent(args: {
     !/call|advisor|growth|consult/i.test(lastAssistantMsg)
   );
 
-  // Demo requested
+  // Demo requested (only for kids/GOC demo — NOT teacher training / GTC demo video requests)
+  const isTeacherTrainingDemo =
+    /\b(?:teacher\s*training|gtc|trainer|academy|demo\s*video)\b/i.test(lower) &&
+    !/\b(?:child|kid|kids|son|daughter|bacha|bachche|goc)\b/i.test(lower);
   const requestsDemo =
-    (isAcceptingCallOffer && isDemoOffer) ||
-    lower.includes('book the demo') ||
-    lower.includes('book my demo') ||
-    lower.includes('book a demo') ||
-    lower.includes('free demo') ||
-    lower.includes('trial class') ||
-    lower.includes('demo class') ||
-    lower.includes('trial for') ||
-    lower.includes('demo for') ||
-    lower.includes('trial class for my son') ||
-    lower.includes('demo class for my son') ||
-    lower.includes('yes book') ||
-    lower.includes('yes, book') ||
-    lower.includes('see a demo') ||
-    lower.includes('product demo') ||
-    lower.includes('abacus demo') ||
-    (lower.includes('demo') && (lower.includes('class') || lower.includes('session') || lower.includes('book') || lower.includes('son') || lower.includes('kid'))) ||
-    (lower.includes('trial') && (lower.includes('class') || lower.includes('session') || lower.includes('book') || lower.includes('son') || lower.includes('kid')));
+    !isTeacherTrainingDemo &&
+    ((isAcceptingCallOffer && isDemoOffer) ||
+      lower.includes('book the demo') ||
+      lower.includes('book my demo') ||
+      lower.includes('book a demo') ||
+      lower.includes('free demo') ||
+      lower.includes('trial class') ||
+      lower.includes('demo class') ||
+      lower.includes('trial for') ||
+      lower.includes('demo for') ||
+      lower.includes('trial class for my son') ||
+      lower.includes('demo class for my son') ||
+      lower.includes('yes book') ||
+      lower.includes('yes, book') ||
+      lower.includes('see a demo') ||
+      lower.includes('product demo') ||
+      lower.includes('abacus demo') ||
+      (lower.includes('demo') && (lower.includes('class') || lower.includes('session') || lower.includes('book') || lower.includes('son') || lower.includes('kid'))) ||
+      (lower.includes('trial') && (lower.includes('class') || lower.includes('session') || lower.includes('book') || lower.includes('son') || lower.includes('kid'))));
   if (requestsDemo) {
     signals.push('requests_demo_or_call');
     stageTagsToAdd.push('DEMO_REQUESTED');
