@@ -61,6 +61,7 @@ export async function GET(request: Request) {
     const { supabase, accountId } = await requireRole('viewer');
     const url = new URL(request.url);
     const view = url.searchParams.get('view') ?? 'latest';
+    const kind = url.searchParams.get('kind') ?? 'zoom';
     const requestedEventId = url.searchParams.get('event_id');
 
     const { data: webinars, error: wErr } = await supabase
@@ -73,7 +74,13 @@ export async function GET(request: Request) {
       return NextResponse.json({ error: wErr.message }, { status: 500 });
     }
 
-    const list = webinars ?? [];
+    const list = (webinars ?? []).filter((w) =>
+      kind === 'evergreen'
+        ? String(w.event_id || '').startsWith('EG-')
+        : kind === 'all'
+          ? true
+          : !String(w.event_id || '').startsWith('EG-')
+    );
     if (list.length === 0) {
       return NextResponse.json({ webinars: [], selectedWebinar: null, attendees: [] });
     }
@@ -83,6 +90,7 @@ export async function GET(request: Request) {
         .from('webinar_attendees')
         .select('*, webinars(event_id, event_date, title)')
         .eq('account_id', accountId)
+        .in('webinar_id', list.map((w) => w.id))
         .order('watch_minutes', { ascending: false })
         .order('lead_score', { ascending: false })
         .order('past_total_minutes', { ascending: false })
