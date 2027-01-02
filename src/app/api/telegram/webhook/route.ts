@@ -24,6 +24,7 @@ import { parseBookingSlot } from '@/lib/calendar/date-parser';
 import { resolveAuditUserId } from '@/lib/api/v1/contacts';
 import { syncContactDealWithPaymentPlan } from '@/lib/payments/sync-deal';
 import { updateLeadTemperature } from '@/lib/ai/actions/tag-service';
+import { triggerIvrWebhook } from '@/lib/ivr/trigger-call';
 
 interface TelegramMessage {
   message_id?: number;
@@ -427,6 +428,20 @@ async function processTelegramUpdate(
           text: replyText,
           aiGenerated: false,
         });
+
+        if (action === 'approve') {
+          const { data: cPhone } = await db
+            .from('contacts')
+            .select('name, phone')
+            .eq('id', conv.contact_id)
+            .maybeSingle();
+          void triggerIvrWebhook(db, conv.account_id, {
+            event: 'demo_confirmed',
+            phone: cPhone?.phone,
+            parentName: cPhone?.name,
+            childName: cPhone?.name,
+          });
+        }
 
         await answerCallback(
           cb.id,
@@ -852,6 +867,7 @@ async function processTelegramUpdate(
 
           const sentList: string[] = [];
           const skippedList: string[] = [];
+          let ivrTriggeredCount = 0;
 
           for (const cid of contactIds) {
             const [{ data: contact }, { data: cvals }, { data: ctags }] = await Promise.all([
@@ -929,6 +945,16 @@ async function processTelegramUpdate(
                 templateLanguage: 'en_US',
                 templateParams: [childName, joinUrl, `${istDateStr} ${formattedTime}`],
               });
+              const ivrRes = await triggerIvrWebhook(db, accountId, {
+                event: 'demo_live',
+                phone: contact?.phone,
+                childName,
+                parentName: contact?.name,
+                demoDate: istDateStr,
+                demoTime: formattedTime,
+                joinUrl,
+              });
+              if (ivrRes.triggered) ivrTriggeredCount++;
               sentList.push(`• ${childName} (${contact?.phone || 'no phone'}) → ${joinUrl}`);
             } catch (sendErr) {
               const reason = sendErr instanceof Error ? sendErr.message : 'send failed';
@@ -938,7 +964,7 @@ async function processTelegramUpdate(
 
           const report = [
             `Live Reminder Dispatched (${istDateStr} ${formattedTime} IST) via goc_class_live:`,
-            `Sent (${sentList.length}):`,
+            `Sent (${sentList.length})${ivrTriggeredCount > 0 ? ` | 📞 IVR Calls: ${ivrTriggeredCount}` : ''}:`,
             ...(sentList.length > 0 ? sentList : ['• None']),
             ...(skippedList.length > 0 ? ['', `Skipped (${skippedList.length}):`, ...skippedList.map((s) => `• ${s}`)] : []),
           ].join('\n');

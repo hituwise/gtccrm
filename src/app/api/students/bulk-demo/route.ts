@@ -9,6 +9,7 @@ import {
   upsertContactCustomFields,
 } from '@/lib/students/sync';
 import { sendMessageToConversation } from '@/lib/whatsapp/send-message';
+import { triggerIvrWebhook } from '@/lib/ivr/trigger-call';
 
 export async function POST(request: Request) {
   try {
@@ -168,6 +169,16 @@ export async function POST(request: Request) {
               templateParams: [childName, joinUrl, `${demoDate} ${demoTime}`.trim()],
             });
           }
+          void triggerIvrWebhook(ctx.supabase, ctx.accountId, {
+            event: reminderMode === 'goc_class_live' ? 'demo_live' : 'demo_confirmed',
+            phone: contact?.phone,
+            childName,
+            parentName: contact?.name,
+            demoDate,
+            demoTime,
+            teacherName: assignedTeacher,
+            joinUrl,
+          });
           sentCount++;
         } catch (sendErr) {
           failedCount++;

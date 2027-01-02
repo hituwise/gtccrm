@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { Loader2, Sparkles, CheckCircle2, Trash2, Eye, EyeOff, QrCode, Upload } from 'lucide-react';
+import { Loader2, Sparkles, CheckCircle2, Trash2, Eye, EyeOff, QrCode, Upload, PhoneCall } from 'lucide-react';
 import { uploadAccountMedia, MEDIA_MAX_BYTES_BY_KIND } from '@/lib/storage/upload-media';
 import { useAuth } from '@/hooks/use-auth';
 import { canEditSettings } from '@/lib/auth/roles';
@@ -634,6 +634,57 @@ export function AiConfig() {
                   </div>
                 </div>
               ) : null}
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <PhoneCall className="h-4 w-4 text-primary" />
+              IVR Call Webhook Integration (Demo Confirmation &amp; Live Reminder)
+            </CardTitle>
+            <CardDescription>
+              Connect your IVR / cloud calling webhook (Exotel, Knowlarity, MyOperator, Make, n8n). LeadPilot sends a JSON POST with phone, phone10, childName, parentName, demoDate, demoTime, and joinUrl.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="ivr-confirm-url">1st Confirmation IVR Webhook URL (on Demo Booked / Confirmed)</Label>
+              <Input
+                id="ivr-confirm-url"
+                value={businessProfile.ivrConfirmWebhookUrl ?? ''}
+                disabled={!canEdit}
+                onChange={(e) =>
+                  setBusinessProfile((prev) => ({ ...prev, ivrConfirmWebhookUrl: e.target.value }))
+                }
+                placeholder="https://your-ivr-provider.com/webhook/demo-confirmed"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="ivr-live-url">Live Reminder IVR Webhook URL (on Telegram / Bulk Live Reminder)</Label>
+              <Input
+                id="ivr-live-url"
+                value={businessProfile.ivrLiveWebhookUrl ?? ''}
+                disabled={!canEdit}
+                onChange={(e) =>
+                  setBusinessProfile((prev) => ({ ...prev, ivrLiveWebhookUrl: e.target.value }))
+                }
+                placeholder="https://your-ivr-provider.com/webhook/demo-live"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="ivr-auth-header">Optional Authorization Header</Label>
+              <Input
+                id="ivr-auth-header"
+                type="password"
+                value={businessProfile.ivrAuthHeader ?? ''}
+                disabled={!canEdit}
+                onChange={(e) =>
+                  setBusinessProfile((prev) => ({ ...prev, ivrAuthHeader: e.target.value }))
+                }
+                placeholder="e.g. Bearer your-api-token (optional)"
+              />
             </div>
           </CardContent>
         </Card>

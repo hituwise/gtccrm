@@ -28,6 +28,7 @@ import { getTenantProducts } from '@/lib/products/tenant-products'
 import { sendTelegramMessage } from '@/lib/telegram/notify'
 import { sendMessageToConversation } from '@/lib/whatsapp/send-message'
 import { ensureContactHasTag, ensureStudentForInterestTag } from '@/lib/students/sync'
+import { triggerIvrWebhook } from '@/lib/ivr/trigger-call'
 import { buildTenantAiSystemPrompt } from '@/lib/ai/tenant-prompt-builder'
 import { validateReplyOutput } from '@/lib/ai/validate'
 import { persistConversationState, getPersistedConversationState } from '@/lib/ai/conversation-state'
@@ -350,6 +351,20 @@ export async function dispatchInboundToAiReply(
                 calendarAction: actionPipelineResult.calendarResult?.action,
                 slotText: actionPipelineResult.calendarResult?.startTime,
               });
+              void db
+                .from('contacts')
+                .select('name, phone')
+                .eq('id', contactId)
+                .maybeSingle()
+                .then(({ data: cData }) =>
+                  triggerIvrWebhook(db, accountId, {
+                    event: 'demo_confirmed',
+                    phone: cData?.phone,
+                    parentName: cData?.name,
+                    childName: cData?.name,
+                    demoDate: actionPipelineResult?.calendarResult?.startTime?.slice(0, 10),
+                  })
+                );
               return;
             }
           }
